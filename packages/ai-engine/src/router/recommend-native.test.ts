@@ -21,7 +21,7 @@ const user = (content: string): ChatMessage[] => [{ role: 'user', content }];
 type DetectMode = 'verdict' | 'throw' | 'implausible' | 'absent';
 let mode: DetectMode = 'verdict';
 let verdict = 'debugging';
-const detectSpy = vi.fn((text: string): string => {
+const detectSpy = vi.fn((_text: string): string => {
   if (mode === 'throw') throw new Error('addon boom');
   if (mode === 'implausible') return 'not-a-task-type';
   return verdict;

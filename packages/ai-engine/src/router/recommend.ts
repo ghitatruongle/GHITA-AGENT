@@ -702,7 +702,7 @@ export class ProviderRecommendationSystem {
       // yields r.task_affinity/r.provider_health = undefined, silently
       // corrupting ProviderRecommendation. Any malformed entry → JS fallback.
       const validEntry = (r: RoutingNativeRecommendation): boolean =>
-        !!r &&
+        Boolean(r) &&
         typeof r.provider === 'string' &&
         typeof r.model === 'string' &&
         typeof r.score === 'number' &&
