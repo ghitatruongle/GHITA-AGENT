@@ -296,14 +296,13 @@ export class HookManager {
       let stdoutBytes = 0;
       let stdoutTruncated = false;
       let settled = false;
-      // Append the cap marker once, the first time the cap is exceeded, so
-      // close-path consumers (exit-2 reason, decision JSON) see the same
-      // truncation signal as the outcome error field.
+      // The marker is NOT appended to `stdout` while accumulating: on
+      // Linux the final chunk can land exactly on the cap, and trimming
+      // the accumulated string at close would then interact with the
+      // marker. Keep the payload byte-exact and attach the marker only
+      // when producing the outcome/reason.
       const noteTruncation = () => {
-        if (!stdoutTruncated) {
-          stdoutTruncated = true;
-          stdout += HOOK_STDOUT_TRUNCATION_MARKER;
-        }
+        stdoutTruncated = true;
       };
       const truncationSuffix = () =>
         stdoutTruncated ? `; ${HOOK_STDOUT_TRUNCATION_MARKER}` : '';
@@ -313,12 +312,12 @@ export class HookManager {
         clearTimeout(timer);
         // Annotate error-bearing outcomes (timeout / spawn error / non-zero
         // exit) with the truncation signal; error-less outcomes keep their
-        // exact shape (stdout itself already ends with the marker).
-        resolve(
+        // exact shape.
+        const outcomeWithTruncation =
           stdoutTruncated && outcome.error
             ? { ...outcome, error: `${outcome.error}${truncationSuffix()}` }
-            : outcome,
-        );
+            : outcome;
+        resolve(outcomeWithTruncation);
       };
       const timer = setTimeout(() => {
         // T2-H9: a hung hook must not outlive its timeout — kill the child
@@ -372,15 +371,10 @@ export class HookManager {
         }
         // Exit code 2 = blocking verdict (matches the Claude Code hooks contract).
         if (code === 2) {
-          const trimmed = stdout.trim();
-          // stdout is capped at HOOK_STDOUT_MAX_BYTES of payload, and the
-          // truncation marker is appended right after that payload. Trimming
-          // the whole string would remove the marker when the payload fills
-          // the cap exactly (no trailing whitespace to trim), so strip the
-          // marker first, trim the payload, then re-attach it at the end.
+          const payload = stdout.trim();
           const reason = stdoutTruncated
-            ? `${trimmed.replace(HOOK_STDOUT_TRUNCATION_MARKER, '').trim()}${HOOK_STDOUT_TRUNCATION_MARKER}`
-            : trimmed;
+            ? `${payload}${HOOK_STDOUT_TRUNCATION_MARKER}`
+            : payload;
           finish({
             ruleId: rule.id,
             ok: true,

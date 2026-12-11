@@ -2,10 +2,13 @@
 # reported in the check output but the `licenses` check still fails CI, so
 # keep the allow-list explicit and narrow.
 [advisories]
-vulnerability = "deny"
-unmaintained = "warn"
+unmaintained = "workspace"
 yanked = "deny"
-notice = "warn"
+# This config is evaluated from the crates workspace. The Tauri lockfile's
+# remaining transitive advisories are ignored at the rustsec/audit-check
+# step in the workflows (working-directory: apps/desktop/src-tauri); they do
+# not occur in this graph, so they are not listed here.
+ignore = []
 
 [bans]
 multiple-versions = "warn"
@@ -13,7 +16,6 @@ wildcards = "allow"
 highlight = "all"
 
 [licenses]
-unlicensed = "deny"
 allow = ["MIT", "Apache-2.0", "BSD-2-Clause", "BSD-3-Clause", "ISC", "Unicode-DFS-2016", "Unicode-3.0", "Zlib", "CC0-1.0", "MPL-2.0"]
 confidence-threshold = 0.8
 

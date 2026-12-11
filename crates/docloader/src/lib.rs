@@ -164,21 +164,44 @@ pub fn extract_docx(data: &[u8]) -> Result<String, String> {
     loop {
         match reader.read_event_into(&mut buf) {
             Ok(quick_xml::events::Event::Start(e)) => match e.name().as_ref() {
-                b"w:t" => in_text_run = true,
-                b"w:p" if !out.is_empty() && !out.ends_with('\n') => out.push('\n'),
+                "w:t" => in_text_run = true,
+                "w:p" if !out.is_empty() && !out.ends_with('\n') => out.push('\n'),
                 _ => {}
             },
             Ok(quick_xml::events::Event::End(e)) => {
-                if e.name().as_ref() == b"w:t" {
+                if e.name().as_ref() == "w:t" {
                     in_text_run = false;
                 }
             }
             Ok(quick_xml::events::Event::Text(t)) => {
                 if in_text_run {
-                    let decoded = t
-                        .unescape()
+                    let decoded = quick_xml::escape::unescape(t.as_ref())
                         .map_err(|e| format!("docx xml unescape error: {e}"))?;
                     out.push_str(&decoded);
+                }
+            }
+            Ok(quick_xml::events::Event::GeneralRef(r)) => {
+                if in_text_run {
+                    if let Some(ch) = r
+                        .resolve_char_ref()
+                        .map_err(|e| format!("docx xml char ref error: {e}"))?
+                    {
+                        out.push(ch);
+                    } else if let Some(value) =
+                        quick_xml::escape::resolve_predefined_entity(r.as_ref())
+                    {
+                        out.push_str(value);
+                    } else {
+                        return Err(format!(
+                            "docx xml unrecognized entity: {}",
+                            r.as_ref()
+                        ));
+                    }
+                }
+            }
+            Ok(quick_xml::events::Event::CData(c)) => {
+                if in_text_run {
+                    out.push_str(c.as_ref());
                 }
             }
             Ok(quick_xml::events::Event::Eof) => break,

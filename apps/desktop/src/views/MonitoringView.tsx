@@ -27,7 +27,7 @@ import { getSharedSocket } from '../utils/sharedSocket';
 let _usage: UsageTelemetry | null = null;
 let _alerts: AlertEngine | null = null;
 let _costSurface: CostSurface | null = null;
-let _trackedHandlers: Array<[string, (...args: never[]) => void]> = [];
+const _trackedHandlers: Array<[string, (...args: never[]) => void]> = [];
 let _socketWired = false;
 
 function getUsage(): UsageTelemetry {
