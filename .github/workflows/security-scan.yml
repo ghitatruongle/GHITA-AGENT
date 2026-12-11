@@ -95,11 +95,13 @@ jobs:
       - name: Generate SBOM (npm format)
         run: |
           npm install -g @cyclonedx/cyclonedx-npm@1
+          export PATH="$(npm bin -g):$PATH"
           cyclonedx-npm --ignore-npm-errors --output-file sbom.npm.json --output-reproducible
 
       - name: Generate SPDX SBOM
         run: |
           npm install -g spdx-sbom-generator
+          export PATH="$(npm bin -g):$PATH"
           spdx-sbom-generator -p . -o sbom.spdx.json
 
       - name: Upload SBOM artifacts

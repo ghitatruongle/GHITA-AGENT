@@ -306,13 +306,15 @@ export class KnowledgeEngine {
 
     const scores = batchCosineScores(
       queryEmbedding,
-      eligible.map((e) => e.chunk.embedding!),
+      eligible.flatMap((e) => (e.chunk.embedding ? [e.chunk.embedding] : [])),
     );
     const results: KnowledgeSearchResult[] = [];
     for (let i = 0; i < eligible.length; i++) {
       const score = scores[i] ?? 0;
+      const item = eligible[i];
+      if (!item) continue;
       if (score >= minScore) {
-        const { chunk, document } = eligible[i]!;
+        const { chunk, document } = item;
         results.push({ chunk, score, document });
       }
     }

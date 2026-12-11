@@ -34,20 +34,6 @@ function sliceOf(
   return tokenIds.slice(offsets[index], offsets[index + 1]);
 }
 
-/** JS oracle for pairwise intersections over flat slices. */
-function intersections(sets: number[][]): number[] {
-  const counts: number[] = [];
-  for (let i = 0; i < sets.length; i++) {
-    for (let j = i + 1; j < sets.length; j++) {
-      const a = new Set(sets[i]);
-      let shared = 0;
-      for (const t of sets[j]!) if (a.has(t)) shared++;
-      counts.push(shared);
-    }
-  }
-  return counts;
-}
-
 /** Contract-correct real-addon fake: thresholded adjacency in the actual
  * QueryResult shape emitted by crates/retrieval ({ ids, scores }). Uses the
  * production empty-set convention (both empty -> 1) and the caller threshold
@@ -84,16 +70,6 @@ function adjacencyFake(
     ids: Uint32Array.from({ length: n }, (_, i) => i),
     scores: Float32Array.from(matrix),
   };
-}
-
-function jaccardOracle(a: number[], b: number[]): number {
-  if (a.length === 0 && b.length === 0) return 1;
-  if (a.length === 0 || b.length === 0) return 0;
-  const sa = new Set(a);
-  let inter = 0;
-  for (const t of b) if (sa.has(t)) inter++;
-  const union = a.length + b.length - inter;
-  return union === 0 ? 0 : inter / union;
 }
 
 function entriesOf(specs: Array<{ id: string; content: string; ts: number }>): CompactableEntry[] {

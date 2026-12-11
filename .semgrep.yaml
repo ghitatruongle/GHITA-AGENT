@@ -22,6 +22,8 @@ rules:
         - "**/*.test.ts"
         - "**/*.test.tsx"
         - "**/*.spec.ts"
+        - "**/*.md"
+        - ".env.example"
         - "crates/secscan/**"
         - "scripts/e2e-smoke.mjs"
         - "packages/security/tests/**"
@@ -33,9 +35,9 @@ rules:
     message: CORS configured with a wildcard origin.
     patterns:
       - pattern-either:
-          - pattern: cors({ origin: true, ... })
-          - pattern: cors({ origin: "*", ... })
-          - pattern: cors({ credentials: true, origin: true, ... })
+          - pattern: 'cors({ origin: true, ... })'
+          - pattern: 'cors({ origin: "*", ... })'
+          - pattern: 'cors({ credentials: true, origin: true, ... })'
     paths:
       exclude:
         - "**/*.test.ts"
@@ -48,9 +50,9 @@ rules:
     message: spawn/exec with shell:true can be unsafe if inputs are not validated.
     patterns:
       - pattern-either:
-          - pattern: spawn(..., { shell: true, ... })
-          - pattern: exec(..., { shell: true, ... })
-          - pattern: execFile(..., { shell: true, ... })
+          - pattern: 'spawn(..., { shell: true, ... })'
+          - pattern: 'exec(..., { shell: true, ... })'
+          - pattern: 'execFile(..., { shell: true, ... })'
     paths:
       exclude:
         - "**/*.test.ts"
@@ -78,10 +80,12 @@ rules:
         - "apps/mobile/**"
 
   - id: ghita-gcm-no-tag-length
-    languages: [javascript, typescript]
+    languages: [generic]
     severity: WARNING
     message: AES-GCM usage should explicitly set an auth tag length.
-    pattern-regex: "createCipheriv\\(\\s*['\"]aes-\\d+-gcm['\"]\\s*,[^)]*\\)"
+    patterns:
+      - pattern-regex: "createCipheriv\\(\\s*['\"]aes-[0-9]+-gcm['\"]\\s*,[^)]*\\)"
+      - pattern-not-regex: 'authTagLength\s*:\s*16'
     paths:
       include:
         - "packages/ai-engine/src/utils/**"

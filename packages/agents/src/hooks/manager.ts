@@ -372,11 +372,20 @@ export class HookManager {
         }
         // Exit code 2 = blocking verdict (matches the Claude Code hooks contract).
         if (code === 2) {
+          const trimmed = stdout.trim();
+          // stdout is capped at HOOK_STDOUT_MAX_BYTES of payload, and the
+          // truncation marker is appended right after that payload. Trimming
+          // the whole string would remove the marker when the payload fills
+          // the cap exactly (no trailing whitespace to trim), so strip the
+          // marker first, trim the payload, then re-attach it at the end.
+          const reason = stdoutTruncated
+            ? `${trimmed.replace(HOOK_STDOUT_TRUNCATION_MARKER, '').trim()}${HOOK_STDOUT_TRUNCATION_MARKER}`
+            : trimmed;
           finish({
             ruleId: rule.id,
             ok: true,
             decision: 'block',
-            reason: stdout.trim() || `hook ${rule.id} exited with code 2`,
+            reason: reason || `hook ${rule.id} exited with code 2`,
             durationMs: this.now() - started,
           });
           return;

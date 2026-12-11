@@ -38,7 +38,8 @@ function splitCommandArgv(command: string): string[] | null {
   let quoteChar: '"' | "'" | null = null;
 
   for (let i = 0; i < command.length; i++) {
-    const ch = command[i]!;
+    const ch = command[i];
+    if (ch === undefined) continue;
     if (quoteChar === "'") {
       if (ch === "'") quoteChar = null;
       else current += ch;
@@ -82,7 +83,8 @@ function splitCommandArgv(command: string): string[] | null {
 function hasUnquotedShellOperator(command: string): boolean {
   let quoteChar: '"' | "'" | null = null;
   for (let i = 0; i < command.length; i++) {
-    const ch = command[i]!;
+    const ch = command[i];
+    if (ch === undefined) continue;
     if (quoteChar === "'") {
       if (ch === "'") quoteChar = null;
       continue;
@@ -137,7 +139,15 @@ function runProcess(
   const argv = splitCommandArgv(command);
   if (argv !== null && !hasUnquotedShellOperator(command)) {
     const [program, ...args] = argv;
-    return runProcessArgv(program!, args, options);
+    if (!program) {
+      return Promise.resolve({
+        exitCode: 126,
+        stdout: '',
+        stderr: 'Command blocked by security policy: unsafe command',
+        duration: Date.now() - startedAt,
+      });
+    }
+    return runProcessArgv(program, args, options);
   }
 
   return new Promise((resolveProcess) => {

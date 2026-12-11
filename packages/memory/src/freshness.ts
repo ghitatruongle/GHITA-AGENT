@@ -233,7 +233,8 @@ export function retrieveEnhanced(
   if (entries.length > 0) {
     const groups = new Map<number, { positions: number[]; timestamps: number[] }>();
     for (let ei = 0; ei < entries.length; ei++) {
-      const entry = entries[ei]!;
+      const entry = entries[ei];
+      if (!entry) continue;
       const ns = (entry.metadata?.namespace as string) || entry.type || 'default';
       const halfLife = namespaceHalfLifes[ns] ?? defaultHalfLife;
       let g = groups.get(halfLife);
@@ -248,7 +249,8 @@ export function retrieveEnhanced(
     for (const [halfLife, g] of groups) {
       const scores = batchDecayScores(g.timestamps, halfLife, now, nativeImpl?.batchDecay);
       for (let k = 0; k < g.positions.length; k++) {
-        decayScores[g.positions[k]!] = scores[k] ?? 0;
+        const position = g.positions[k];
+        if (position !== undefined) decayScores[position] = scores[k] ?? 0;
       }
     }
   }
@@ -261,9 +263,10 @@ export function retrieveEnhanced(
     const positions: number[] = [];
     const vectors: number[][] = [];
     for (let ei = 0; ei < entries.length; ei++) {
+      const current = entries[ei];
+      if (!current) continue;
       const vec =
-        (entries[ei] as unknown as { vector?: number[] }).vector ||
-        entries[ei]!.metadata?.vector;
+        (current as unknown as { vector?: number[] }).vector || current.metadata?.vector;
       if (Array.isArray(vec)) {
         positions.push(ei);
         vectors.push(vec as number[]);
@@ -273,7 +276,8 @@ export function retrieveEnhanced(
       const scores = batchCosineScores(queryVector, vectors, nativeImpl?.batchCosine);
       cosineScores = new Array<number>(entries.length).fill(0);
       for (let k = 0; k < positions.length; k++) {
-        cosineScores[positions[k]!] = scores[k] ?? 0;
+        const position = positions[k];
+        if (position !== undefined) cosineScores[position] = scores[k] ?? 0;
       }
     }
   }

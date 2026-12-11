@@ -421,7 +421,9 @@ export function batchCosineArgmax(
   let bestIndex = -1;
   let bestScore = -Infinity;
   for (let i = 0; i < candidates.length; i++) {
-    const s = cosineSimilarityJS(query, candidates[i]!);
+    const candidate = candidates[i];
+    if (!candidate) continue;
+    const s = cosineSimilarityJS(query, candidate);
     if (s > bestScore) {
       bestScore = s;
       bestIndex = i;
@@ -870,8 +872,10 @@ export class RustMemoryAddon {
     const scored: SemanticSearchResult[] = [];
     for (let i = 0; i < filtered.length; i++) {
       const score = scores[i] ?? 0;
+      const entry = filtered[i];
+      if (!entry) continue;
       if (score >= minScore) {
-        scored.push({ entry: filtered[i]!, score });
+        scored.push({ entry, score });
       }
     }
 

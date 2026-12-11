@@ -242,9 +242,11 @@ export class CrossSessionSearch {
         }
         const scores = batchCosineScores(options.queryVector, vectors);
         for (let i = 0; i < ids.length; i++) {
+          const id = ids[i];
+          if (!id) continue;
           const vs = scores[i] ?? 0;
-          if (vs >= minScore) candidateSessionIds.add(ids[i]!);
-          vecScores.set(ids[i]!, vs);
+          if (vs >= minScore) candidateSessionIds.add(id);
+          vecScores.set(id, vs);
         }
       }
     }
@@ -352,7 +354,11 @@ export class CrossSessionSearch {
       }
       if (vectors.length > 0) {
         const scores = batchCosineScores(options.queryVector, vectors);
-        for (let i = 0; i < ids.length; i++) fallbackScores.set(ids[i]!, scores[i] ?? 0);
+        for (let i = 0; i < ids.length; i++) {
+          const id = ids[i];
+          if (!id) continue;
+          fallbackScores.set(id, scores[i] ?? 0);
+        }
       }
     }
 
