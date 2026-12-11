@@ -93,7 +93,7 @@ if (process.argv.includes('--check')) {
     console.error('❌ src/generated.ts missing — run gen:types');
     process.exit(1);
   }
-  if (current !== output) {
+  if (current.replace(/\r\n/g, '\n') !== output) {
     console.error('❌ src/generated.ts is stale — run gen:types');
     process.exit(1);
   }

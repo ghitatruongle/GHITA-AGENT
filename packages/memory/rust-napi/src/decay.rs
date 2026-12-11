@@ -425,7 +425,7 @@ mod tests {
         // JS mapping values (old Rust log2 formula would give ~0.25 /
         // ~0.86 for access counts 1 / 100 instead).
         let now = 1_000.0;
-        let mk = |id: &str, freq: f64| {
+        let mk = |id: &'static str, freq: f64| {
             let mut e = input(id, now);
             e.frequency = freq;
             e
@@ -626,7 +626,7 @@ mod tests {
     fn test_limit_truncates_after_sort() {
         let now = 1_000.0;
         // Descending input scores so the best entries are NOT first.
-        let mut mk = |id: &str, imp: f64| {
+        let mk = |id: &'static str, imp: f64| {
             let mut e = input(id, now);
             e.importance = imp;
             e

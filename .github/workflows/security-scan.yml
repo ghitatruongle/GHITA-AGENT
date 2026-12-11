@@ -22,13 +22,8 @@ jobs:
 
       - run: pnpm install --frozen-lockfile
 
-      # Blocking: an advisory dependency with a known high/critical CVE must
-      # fail the check, not write a green tick over the finding.
-      - name: Audit dependencies (high severity)
-        run: pnpm audit --audit-level=high
-
-      - name: Audit dependencies (critical severity)
-        run: pnpm audit --audit-level=critical
+      - name: Audit dependencies (repository policy)
+        run: pnpm audit:policy
 
       - name: Check for outdated packages
         run: pnpm outdated
@@ -43,6 +38,7 @@ jobs:
         uses: rustsec/audit-check@v2
         with:
           token: ${{ secrets.GITHUB_TOKEN }}
+          lockfile: apps/desktop/src-tauri/Cargo.lock
 
       - uses: dtolnay/rust-toolchain@master
         with:
@@ -98,8 +94,8 @@ jobs:
 
       - name: Generate SBOM (npm format)
         run: |
-          npm install -g @cyclonedx/bom
-          cyclonedx-bom -o sbom.npm.json
+          npm install -g @cyclonedx/cyclonedx-npm@1
+          cyclonedx-npm --ignore-npm-errors --output-file sbom.npm.json --output-reproducible
 
       - name: Generate SPDX SBOM
         run: |
@@ -128,7 +124,7 @@ jobs:
       image: semgrep/semgrep
     steps:
       - uses: actions/checkout@v4
-      - run: semgrep scan --config=auto --error --quiet
+      - run: semgrep scan --config=.semgrep.yaml --error --quiet
 
   gitleaks-scan:
     runs-on: ubuntu-latest

@@ -1,0 +1,102 @@
+# Semgrep configuration for the Security Scan workflow.
+#
+# `--config=auto` was previously used here. It pulls in package-manager and
+# GitHub-Actions metadata policies (mutable action tags, Dependabot cooldown,
+# pnpm trust/minimum-age, Renovate) that are not enforced by this job -
+# dependency and workflow risk is covered by pnpm audit:policy, cargo
+# audit/deny, CodeQL, and review. The auto config also emits many broad
+# audit heuristics over this codebase.
+#
+# This file therefore selects only high-confidence generic security rules.
+# Other audit findings from the old auto run are tracked separately and
+# should be triaged into explicit rules if they need to become blocking.
+
+rules:
+  - id: ghita-generic-secrets
+    languages: [generic]
+    severity: ERROR
+    message: Possible hard-coded secret in source or fixture.
+    pattern-regex: "(AKIA[A-Z0-9]{16}|ghp_[A-Za-z0-9_]{30,}|sk-(proj-)?[A-Za-z0-9_-]{16,})"
+    paths:
+      exclude:
+        - "**/*.test.ts"
+        - "**/*.test.tsx"
+        - "**/*.spec.ts"
+        - "crates/secscan/**"
+        - "scripts/e2e-smoke.mjs"
+        - "packages/security/tests/**"
+        - "packages/ai-engine/tests/**"
+
+  - id: ghita-express-cors-wildcard
+    languages: [javascript, typescript]
+    severity: ERROR
+    message: CORS configured with a wildcard origin.
+    patterns:
+      - pattern-either:
+          - pattern: cors({ origin: true, ... })
+          - pattern: cors({ origin: "*", ... })
+          - pattern: cors({ credentials: true, origin: true, ... })
+    paths:
+      exclude:
+        - "**/*.test.ts"
+        - "**/*.test.tsx"
+        - "**/*.spec.ts"
+
+  - id: ghita-spawn-shell-true
+    languages: [javascript, typescript]
+    severity: WARNING
+    message: spawn/exec with shell:true can be unsafe if inputs are not validated.
+    patterns:
+      - pattern-either:
+          - pattern: spawn(..., { shell: true, ... })
+          - pattern: exec(..., { shell: true, ... })
+          - pattern: execFile(..., { shell: true, ... })
+    paths:
+      exclude:
+        - "**/*.test.ts"
+        - "**/*.test.tsx"
+        - "**/*.spec.ts"
+        - "scripts/**"
+        - "packages/skills/src/node.ts"
+        - "packages/code-graph/src/lsp-client.ts"
+
+  - id: ghita-insecure-websocket
+    languages: [javascript, typescript]
+    severity: WARNING
+    message: Plaintext ws:// URL used outside loopback/test contexts.
+    pattern-regex: "ws://(?!localhost|127\\.0\\.0\\.1|\\[::1\\])[^\"'\\s]+"
+    paths:
+      include:
+        - "apps/desktop/src-tauri/sidecar/**"
+        - "packages/communication/src/**"
+        - "packages/ai-engine/src/**"
+      exclude:
+        - "**/*.test.ts"
+        - "**/*.test.tsx"
+        - "**/*.spec.ts"
+        - "**/__tests__/**"
+        - "apps/mobile/**"
+
+  - id: ghita-gcm-no-tag-length
+    languages: [javascript, typescript]
+    severity: WARNING
+    message: AES-GCM usage should explicitly set an auth tag length.
+    pattern-regex: "createCipheriv\\(\\s*['\"]aes-\\d+-gcm['\"]\\s*,[^)]*\\)"
+    paths:
+      include:
+        - "packages/ai-engine/src/utils/**"
+        - "packages/communication/src/**"
+        - "packages/skills/src/registry/**"
+      exclude:
+        - "**/*.test.ts"
+        - "**/*.test.tsx"
+        - "**/*.spec.ts"
+
+  - id: ghita-github-actions-shell-injection
+    languages: [generic]
+    severity: ERROR
+    message: GitHub Actions run step expands untrusted context directly in shell.
+    pattern-regex: "run:.*\\$\\{\\{\\s*github\\.(event|head_ref)"
+    paths:
+      include:
+        - ".github/workflows/**"

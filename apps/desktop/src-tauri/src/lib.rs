@@ -188,9 +188,7 @@ pub fn is_secret_bearing_path(path: &Path) -> bool {
     let slash = lowered.replace('\\', "/");
     let slash = slash.trim_end_matches('/');
     SECRET_BEARING_DIRS.iter().any(|dir| {
-        slash == *dir
-            || slash.ends_with(&format!("/{dir}"))
-            || slash.contains(&format!("/{dir}/"))
+        slash == *dir || slash.ends_with(&format!("/{dir}")) || slash.contains(&format!("/{dir}/"))
     })
 }
 
@@ -1072,7 +1070,9 @@ impl Drop for ProcessJobGuard {
     fn drop(&mut self) {
         if let Some(job) = self.0.take() {
             unsafe {
-                windows_sys::Win32::Foundation::CloseHandle(job as windows_sys::Win32::Foundation::HANDLE);
+                windows_sys::Win32::Foundation::CloseHandle(
+                    job as windows_sys::Win32::Foundation::HANDLE,
+                );
             }
         }
     }
@@ -1206,8 +1206,7 @@ fn verify_bundled_script(script_path: &std::path::Path) -> Result<(), String> {
             manifest_path.display()
         ));
     }
-    let bytes =
-        fs::read(script_path).map_err(|e| format!("Failed to read sidecar bundle: {e}"))?;
+    let bytes = fs::read(script_path).map_err(|e| format!("Failed to read sidecar bundle: {e}"))?;
     let mut hasher = Sha256::new();
     hasher.update(&bytes);
     let actual_hex: String = hasher
@@ -2578,7 +2577,10 @@ mod security_tests {
             .map(|e| e.file_name().to_string_lossy().into_owned())
             .filter(|n| n.contains(".tmp-"))
             .collect();
-        assert!(leftovers.is_empty(), "staged temp files leaked: {leftovers:?}");
+        assert!(
+            leftovers.is_empty(),
+            "staged temp files leaked: {leftovers:?}"
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

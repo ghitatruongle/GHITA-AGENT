@@ -43,7 +43,7 @@ export function parsePluginSpec(input: string): PluginSpec {
 
 /** A git ref must not look like a flag or contain shell/path metacharacters. */
 function assertSafeRef(ref: string): void {
-  if (!/^[A-Za-z0-9._\/-]+$/.test(ref) || ref.startsWith('-') || ref.includes('..')) {
+  if (!/^[A-Za-z0-9._/-]+$/.test(ref) || ref.startsWith('-') || ref.includes('..')) {
     throw new Error(`Unsafe git ref: ${ref}`);
   }
 }

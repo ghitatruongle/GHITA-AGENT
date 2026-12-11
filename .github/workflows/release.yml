@@ -68,6 +68,7 @@ jobs:
         uses: rustsec/audit-check@v2
         with:
           token: ${{ secrets.GITHUB_TOKEN }}
+          lockfile: apps/desktop/src-tauri/Cargo.lock
       - name: Install cargo-deny
         run: cargo install cargo-deny --locked
       - name: cargo deny check
