@@ -360,17 +360,24 @@ export class HookManager {
       child.on('close', (code) => {
         const parsed = parseDecisionOutput(stdout);
         if (parsed?.decision === 'block' || parsed?.decision === 'ask') {
+          const baseReason = parsed.reason ?? `blocked by hook ${rule.id}`;
+          const reason = stdoutTruncated
+            ? `${baseReason.split(HOOK_STDOUT_TRUNCATION_MARKER).join('').trim()}${HOOK_STDOUT_TRUNCATION_MARKER}`
+            : baseReason;
           finish({
             ruleId: rule.id,
             ok: true,
             decision: parsed.decision,
-            reason: parsed.reason ?? `blocked by hook ${rule.id}`,
+            reason,
             durationMs: this.now() - started,
           });
           return;
         }
-        // Exit code 2 = blocking verdict (matches the Claude Code hooks contract).
-        if (code === 2) {
+        // A truncated stdout can cut a decision JSON in half, making it
+        // unparseable above even though the hook meant to block. Preserve
+        // the blocking contract for exit 2 / truncated output instead of
+        // silently allowing it.
+        if (code === 2 || stdoutTruncated) {
           const payload = stdout
             .split(HOOK_STDOUT_TRUNCATION_MARKER)
             .join('')
