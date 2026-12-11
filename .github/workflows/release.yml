@@ -64,6 +64,8 @@ jobs:
         run: cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml --locked
       - name: Run Clippy with warnings denied
         run: cargo clippy --manifest-path apps/desktop/src-tauri/Cargo.toml --all-targets --all-features --locked -- -D warnings
+      - name: Install cargo-audit
+        run: cargo install cargo-audit --locked
       - name: RustSec audit (Cargo.lock vulnerabilities)
         working-directory: apps/desktop/src-tauri
         run: >

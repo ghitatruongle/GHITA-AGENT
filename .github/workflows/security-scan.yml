@@ -34,6 +34,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Install cargo-audit
+        run: cargo install cargo-audit --locked
+
       - name: RustSec audit (Cargo.lock vulnerabilities)
         working-directory: apps/desktop/src-tauri
         run: >
