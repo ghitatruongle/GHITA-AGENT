@@ -5,8 +5,12 @@
 //! - Blast Radius transitive impact analysis
 //! - Tarjan's Strongly Connected Components (SCC) for Cycle Detection
 //! - Tree-sitter AST symbol & import parsing
+//! - Line-range containment parent search for hierarchy building
+//!   (`hierarchy.rs`; numeric core for `buildHierarchy` in
+//!   `packages/agents/src/checker/astLock.ts`)
 
 pub mod ast;
+pub mod hierarchy;
 
 #[cfg(feature = "addon")]
 mod napi;
@@ -30,13 +34,29 @@ pub struct BlastRadiusResult {
     pub impact_score: f32,
 }
 
+/// Zip-prefix policy for mismatched `from`/`to` lengths (chosen uniformly
+/// for pagerank/callers/callees/find_cycles): iterate
+/// `from.iter().zip(&to)` so only complete pairs are edges and the excess
+/// tail of the longer array is dropped. `from`/`to` arrive as separate JS
+/// arrays through napi and a caller bug can desync them; indexing `to` by
+/// `from.len()` panicked (abort across the FFI boundary). Zip-truncation
+/// keeps every binding infallible and matches the zip-prefix graph, so no
+/// napi-side validation/error surface is needed. `weight` is untouched:
+/// a short weight array defaults to 1.0 per edge and excess weights are
+/// ignored, exactly as before.
+macro_rules! edge_pairs {
+    ($edges:expr) => {
+        $edges.from.iter().zip($edges.to.iter())
+    };
+}
+
 /// PageRank (power iteration) with dangling-mass distribution.
 pub fn pagerank(n: usize, edges: &CsrGraph, damping: f32, iterations: usize) -> Vec<f32> {
     if n == 0 {
         return Vec::new();
     }
     let mut out_weight = vec![0.0f32; n];
-    for (i, &from) in edges.from.iter().enumerate() {
+    for (i, (&from, _)) in edge_pairs!(edges).enumerate() {
         if (from as usize) < n {
             out_weight[from as usize] += edges.weight.get(i).copied().unwrap_or(1.0);
         }
@@ -57,9 +77,9 @@ pub fn pagerank(n: usize, edges: &CsrGraph, damping: f32, iterations: usize) -> 
         }
         let dangling_share = (damping * dangling_mass) / n as f32;
 
-        for i in 0..edges.from.len() {
-            let from = edges.from[i] as usize;
-            let to = edges.to[i] as usize;
+        for (i, (&from, &to)) in edge_pairs!(edges).enumerate() {
+            let from = from as usize;
+            let to = to as usize;
             if from < n && to < n {
                 let w = edges.weight.get(i).copied().unwrap_or(1.0);
                 let out = out_weight[from].max(1e-9);
@@ -82,9 +102,7 @@ pub fn pagerank(n: usize, edges: &CsrGraph, damping: f32, iterations: usize) -> 
 pub fn callers(target: u32, edges: &CsrGraph, max_depth: usize) -> Vec<u32> {
     // Build reverse adjacency list: to -> Vec<from>
     let mut rev_adj: std::collections::HashMap<u32, Vec<u32>> = std::collections::HashMap::new();
-    for i in 0..edges.from.len() {
-        let from = edges.from[i];
-        let to = edges.to[i];
+    for (&from, &to) in edge_pairs!(edges) {
         rev_adj.entry(to).or_default().push(from);
     }
 
@@ -118,9 +136,7 @@ pub fn callers(target: u32, edges: &CsrGraph, max_depth: usize) -> Vec<u32> {
 pub fn callees(source: u32, edges: &CsrGraph, max_depth: usize) -> Vec<u32> {
     // Build forward adjacency list: from -> Vec<to>
     let mut fwd_adj: std::collections::HashMap<u32, Vec<u32>> = std::collections::HashMap::new();
-    for i in 0..edges.from.len() {
-        let from = edges.from[i];
-        let to = edges.to[i];
+    for (&from, &to) in edge_pairs!(edges) {
         fwd_adj.entry(from).or_default().push(to);
     }
 
@@ -205,9 +221,8 @@ pub fn blast_radius(
 /// overflowed the thread stack on very deep dependency chains.
 pub fn find_cycles(n: usize, edges: &CsrGraph) -> Vec<Vec<u32>> {
     let mut adj: Vec<Vec<u32>> = vec![Vec::new(); n];
-    for i in 0..edges.from.len() {
-        let from = edges.from[i] as usize;
-        let to = edges.to[i];
+    for (&from, &to) in edge_pairs!(edges) {
+        let from = from as usize;
         if from < n {
             adj[from].push(to);
         }
@@ -402,5 +417,43 @@ mod tests {
         let cycles = find_cycles(3, &edges);
         assert_eq!(cycles.len(), 1);
         assert_eq!(cycles[0], vec![0, 1, 2]);
+    }
+
+    /// Regression: `from`/`to` desynced through napi must not panic any of
+    /// the four traversal kernels — they all see the zip-prefix graph
+    /// (complete pairs only, excess tail dropped).
+    #[test]
+    fn mismatched_edge_lengths_use_zip_prefix() {
+        // from longer than to: pairs (2->1), (1->0); the 99 tail is dropped.
+        let long_from = CsrGraph {
+            from: vec![2, 1, 99],
+            to: vec![1, 0],
+            weight: vec![1.0, 1.0, 1.0],
+        };
+        let zip_from = CsrGraph {
+            from: vec![2, 1],
+            to: vec![1, 0],
+            weight: vec![1.0, 1.0],
+        };
+        assert_eq!(callers(0, &long_from, 5), callers(0, &zip_from, 5));
+        assert_eq!(callees(2, &long_from, 5), callees(2, &zip_from, 5));
+        assert_eq!(
+            pagerank(3, &long_from, 0.85, 10),
+            pagerank(3, &zip_from, 0.85, 10)
+        );
+        assert_eq!(find_cycles(3, &long_from), find_cycles(3, &zip_from));
+
+        // to longer than from: pairs (0->1), the 2 tail is dropped — the
+        // 0->1->2->0 cycle is broken, so no cycle is reported.
+        let long_to = CsrGraph {
+            from: vec![0],
+            to: vec![1, 2],
+            weight: vec![1.0, 1.0],
+        };
+        assert_eq!(callees(0, &long_to, 5), vec![1]);
+        assert!(find_cycles(3, &long_to).is_empty());
+        let rank = pagerank(3, &long_to, 0.85, 10);
+        assert_eq!(rank.len(), 3);
+        assert!(rank.iter().all(|r| r.is_finite()));
     }
 }

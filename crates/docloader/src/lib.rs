@@ -105,25 +105,57 @@ pub fn extract_text(data: &[u8], mime: &str) -> String {
     }
 }
 
+/// Trần kích thước entry `word/document.xml` sau giải nén (16 MiB). Đầu vào
+/// là Buffer từ JS (document không tin cậy): entry khai báo lớn trong zip
+/// header (zip-bomb) phải bị từ chối TRƯỚC khi giải nén vào RAM. 16 MiB gấp
+/// nhiều lần tài liệu thật (văn bản trích xuất từ một file .docx thông
+/// thường nằm trong vài trăm KB XML) mà vẫn chặn được phình RAM; phần đọc
+/// thực tế còn bị `read_entry_capped` chốt chặn cả khi header khai nhỏ hơn
+/// dữ liệu thật.
+const MAX_DOCX_DOCUMENT_XML_BYTES: u64 = 16 * 1024 * 1024;
+
+/// Đọc tối đa `cap` byte từ một reader vào String. Đọc `cap + 1` byte: đủ
+/// cap để phân biệt "đúng trần" với "vượt trần"; vượt → lỗi rõ ràng cùng
+/// mẫu `map_err` của crate, không phân tích XML bị cắt nửa chừng. Byte
+/// không phải UTF-8 → lỗi đọc như `read_to_string` trước đây.
+fn read_entry_capped<S: std::io::Read>(reader: &mut S, cap: u64) -> Result<String, String> {
+    use std::io::Read as _;
+    let mut limited = reader.take(cap + 1);
+    let mut bytes = Vec::new();
+    limited
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("docx xml read error: {e}"))?;
+    if bytes.len() as u64 > cap {
+        return Err(format!(
+            "docx xml entry exceeds size limit of {cap} bytes"
+        ));
+    }
+    String::from_utf8(bytes).map_err(|e| format!("docx xml read error: {e}"))
+}
+
 /// Extract text from a DOCX (Office Open XML) buffer: unzip
 /// `word/document.xml`, concatenate `<w:t>` runs, and insert newlines at
 /// paragraph boundaries. Replaces the JS latin1+regex path, which only worked
 /// on STORED (uncompressed) zip entries — real documents are DEFLATE-compressed.
 #[cfg(feature = "docx")]
 pub fn extract_docx(data: &[u8]) -> Result<String, String> {
-    use std::io::Read;
-
     let mut archive = zip::ZipArchive::new(std::io::Cursor::new(data))
         .map_err(|e| format!("invalid docx (zip): {e}"))?;
-    let mut xml = String::new();
-    {
+    let xml = {
         let mut entry = archive
             .by_name("word/document.xml")
             .map_err(|e| format!("docx missing word/document.xml: {e}"))?;
-        entry
-            .read_to_string(&mut xml)
-            .map_err(|e| format!("docx xml read error: {e}"))?;
-    }
+        // Kiểm tra kích thước đã khai báo TRƯỚC khi đọc: header khai vượt
+        // trần → từ chối ngay, không giải nén vào RAM.
+        let declared = entry.size();
+        if declared > MAX_DOCX_DOCUMENT_XML_BYTES {
+            return Err(format!(
+                "docx xml entry exceeds size limit of {MAX_DOCX_DOCUMENT_XML_BYTES} bytes (declared {declared} bytes)"
+            ));
+        }
+        // Trần khi đọc bao luôn trường hợp header khai nhỏ hơn thực tế.
+        read_entry_capped(&mut entry, MAX_DOCX_DOCUMENT_XML_BYTES)?
+    };
 
     let mut out = String::new();
     let mut in_text_run = false;
@@ -319,6 +351,57 @@ mod tests {
     #[test]
     fn extract_docx_rejects_non_zip_input() {
         assert!(extract_docx(b"not a zip").is_err());
+    }
+
+    #[cfg(feature = "docx")]
+    #[test]
+    fn read_entry_capped_rejects_oversize_and_keeps_small_intact() {
+        use std::io::Cursor;
+        // Vượt trần khi đọc (header khai nhỏ hơn thực tế) → lỗi rõ ràng.
+        let mut big = Cursor::new(vec![b'a'; 128]);
+        let err = read_entry_capped(&mut big, 64).unwrap_err();
+        assert!(
+            err.contains("exceeds size limit"),
+            "oversize must be rejected with a clear error, was: {err}"
+        );
+        // Đúng bằng trần → hợp lệ, nguyên vẹn.
+        let mut at_cap = Cursor::new(vec![b'b'; 64]);
+        assert_eq!(read_entry_capped(&mut at_cap, 64).unwrap().len(), 64);
+        // Nhỏ hơn trần → nguyên vẹn từng byte.
+        let mut small = Cursor::new(b"<w:p>ok</w:p>".to_vec());
+        assert_eq!(read_entry_capped(&mut small, 64).unwrap(), "<w:p>ok</w:p>");
+    }
+
+    #[cfg(feature = "docx")]
+    #[test]
+    fn extract_docx_rejects_entry_declared_over_cap_before_reading() {
+        // Entry khai báo (header) lớn hơn trần → bị từ chối trước khi đọc.
+        // ZipWriter set `size` từ dữ liệu ghi thật nên entry này khai đúng
+        // kích thước thực (cap + 1 byte) — đủ để kích hoạt nhánh kiểm
+        // `entry.size()`; không cần chế binary zip thủ công. Dữ liệu toàn
+        // byte lặp nên file nén rất nhỏ dù kích thước khai báo lớn.
+        let oversize = vec![b'x'; (MAX_DOCX_DOCUMENT_XML_BYTES as usize) + 1];
+        let docx = build_test_docx(&oversize);
+        let err = extract_docx(&docx).unwrap_err();
+        assert!(
+            err.contains("exceeds size limit"),
+            "declared-oversize entry must be rejected, was: {err}"
+        );
+        assert!(
+            err.contains("declared"),
+            "rejection must happen at header check, was: {err}"
+        );
+    }
+
+    #[cfg(feature = "docx")]
+    #[test]
+    fn extract_docx_under_cap_still_parses() {
+        // Tài liệu hợp lệ nhỏ (đã có ở test extraction) vẫn parse đúng
+        // sau khi thêm các chốt trần.
+        let docx = build_test_docx(
+            br#"<w:document xmlns:w="u"><w:body><w:p><w:t>under cap</w:t></w:p></w:body></w:document>"#,
+        );
+        assert_eq!(extract_docx(&docx).unwrap(), "under cap");
     }
 
     #[cfg(all(feature = "docx", test))]

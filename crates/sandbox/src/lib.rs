@@ -1023,9 +1023,49 @@ fn kill_child_tree(
 /// bị vô hiệu hoàn toàn ở nhánh exit tự nhiên.
 const PIPE_DRAIN_DEADLINE: Duration = Duration::from_millis(1000);
 
-/// Đọc toàn bộ một pipe trên thread phụ, gửi `(is_stdout, buf)` qua channel
-/// khi tới EOF. Thread chỉ kết thúc khi MỌI holder của write-end thoát —
-/// caller bắt buộc phải áp deadline, không được join trực tiếp.
+/// Trần tích lũy output cho MỖI pipe reader (stdout và stderr riêng) —
+/// trần RAM mà tiến trình cha giữ cho output của child. 1 MiB/stream là
+/// đúng mức fallback JS của sandbox đã dùng (`FALLBACK_MAX_BUFFER_BYTES`
+/// trong `packages/security/src/sandbox/runner.ts`) và mức
+/// computer-use cắt stdout/stderr (`packages/computer-use/src/sandbox.ts`);
+/// hai reader cùng lúc giữ tối đa 2 MiB. Lưu ý `io_write_limit_mb` không
+/// thay được trần này: đó là ngân sách ghi file của cả process tree
+/// (Windows Job Object IO counters, mặc định `None`), không phải dữ liệu
+/// đọc về tiến trình cha qua pipe.
+///
+/// Vượt trần → dừng tích lũy nhưng TIẾP TỤC drain tới EOF (bỏ phần dư):
+/// dừng đọc hẳn sẽ làm đầy pipe và block child tới timeout, kill child vì
+/// output lớn sẽ đổi exit code/state của một run chỉ đơn thuần xuất nhiều
+/// output. Đánh đổi: child xuất vô hạn vẫn chạy tới timeout sẵn có, chỉ
+/// tốn CPU của chính nó — RAM của cha bị chặn cứng ở trần này.
+const PIPE_OUTPUT_CAP_BYTES: usize = 1_048_576;
+
+/// Đọc một pipe tới EOF, tích lũy tối đa `cap` byte đầu; phần vượt trần bị
+/// drain bỏ qua (không lưu) để write-end không bao giờ đầy vì phía đọc.
+/// Lỗi read giữa chừng → trả phần đã tích lũy (hành vi cũ).
+fn read_pipe_capped<S: std::io::Read>(stream: &mut S, cap: usize) -> Vec<u8> {
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 8192];
+    loop {
+        match stream.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                let room = cap.saturating_sub(buf.len());
+                if room > 0 {
+                    buf.extend_from_slice(&chunk[..n.min(room)]);
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    buf
+}
+
+/// Đọc một pipe trên thread phụ, gửi `(is_stdout, buf)` qua channel khi tới
+/// EOF. Thread chỉ kết thúc khi MỌI holder của write-end thoát —
+/// caller bắt buộc phải áp deadline, không được join trực tiếp. Output bị
+/// cắt ở `PIPE_OUTPUT_CAP_BYTES` (xem hằng số trên) — hiện chưa có cờ
+/// `truncated` ở tầng kết quả nên phần bị cắt không được đánh dấu riêng.
 fn spawn_pipe_reader<S: std::io::Read + Send + 'static>(
     stream: Option<S>,
     is_stdout: bool,
@@ -1035,10 +1075,9 @@ fn spawn_pipe_reader<S: std::io::Read + Send + 'static>(
         Some(mut stream) => {
             let tx = tx.clone();
             std::thread::spawn(move || {
-                let mut buf = Vec::new();
                 // Lỗi read (pipe hỏng giữa chừng) → trả những gì đã đọc;
                 // không lan truyền lỗi vì caller chốt bằng deadline.
-                let _ = stream.read_to_end(&mut buf);
+                let buf = read_pipe_capped(&mut stream, PIPE_OUTPUT_CAP_BYTES);
                 let _ = tx.send((is_stdout, buf));
             });
             1
@@ -1484,6 +1523,39 @@ pub fn spawn_sandboxed(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pipe_reader_caps_accumulation_but_drains_to_eof() {
+        use std::io::Cursor;
+        // Stream xuất quá `PIPE_OUTPUT_CAP_BYTES` → tích lũy bị cắt đúng ở
+        // trần, hàm kết thúc (đã drain tới EOF — Cursor cạn).
+        let cap = 64;
+        let mut stream = Cursor::new(vec![b'x'; cap * 4]);
+        let buf = read_pipe_capped(&mut stream, cap);
+        assert_eq!(buf.len(), cap);
+        assert!(buf.iter().all(|&b| b == b'x'));
+        assert_eq!(stream.position(), (cap * 4) as u64);
+
+        // Dưới trần → dữ liệu nguyên vẹn từng byte.
+        let mut stream = Cursor::new(b"hello sandboxed world".to_vec());
+        let buf = read_pipe_capped(&mut stream, cap);
+        assert_eq!(buf, b"hello sandboxed world");
+    }
+
+    #[test]
+    fn pipe_reader_thread_terminates_over_cap() {
+        use std::io::Cursor;
+        // Qua chính thread reader: stream dài → nhận message đúng trần,
+        // không treo (recv_timeout thay cho recv trần).
+        let (tx, rx) = std::sync::mpsc::channel();
+        let big = vec![b'y'; PIPE_OUTPUT_CAP_BYTES + 4096];
+        assert_eq!(spawn_pipe_reader(Some(Cursor::new(big)), true, &tx), 1);
+        let (is_stdout, buf) = rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("reader must finish after draining");
+        assert!(is_stdout);
+        assert_eq!(buf.len(), PIPE_OUTPUT_CAP_BYTES);
+    }
 
     #[test]
     fn profile_roundtrip() {

@@ -4,7 +4,7 @@
     "build": {
       "dependsOn": ["^build"],
       "outputs": ["dist/**"],
-      "inputs": ["src/**/*.ts", "src/**/*.tsx", "tsconfig.json", "package.json"]
+      "inputs": ["src/**/*.ts", "src/**/*.tsx", "src/**/*.json", "scripts/**/*.mjs", "tsconfig.json", "package.json"]
     },
     "dev": {
       "cache": false,
@@ -16,7 +16,7 @@
     },
     "typecheck": {
       "dependsOn": ["^build"],
-      "inputs": ["src/**/*.ts", "src/**/*.tsx", "tsconfig.json"]
+      "inputs": ["src/**/*.ts", "src/**/*.tsx", "src/**/*.json", "tsconfig.json"]
     },
     "quality:tests": {
       "dependsOn": ["^build"],
@@ -25,12 +25,12 @@
     "test": {
       "dependsOn": ["^build"],
       "outputs": ["coverage/**"],
-      "inputs": ["src/**/*.ts", "src/**/*.test.ts", "tests/**/*.test.ts", "vitest.config.ts"]
+      "inputs": ["src/**/*.ts", "src/**/*.json", "src/**/*.test.ts", "tests/**/*.test.ts", "vitest.config.ts"]
     },
     "test:coverage": {
       "dependsOn": ["^build"],
       "outputs": ["coverage/**"],
-      "inputs": ["src/**/*.ts", "src/**/*.test.ts", "tests/**/*.test.ts", "vitest.config.ts"]
+      "inputs": ["src/**/*.ts", "src/**/*.json", "src/**/*.test.ts", "tests/**/*.test.ts", "vitest.config.ts"]
     },
     "clean": {
       "cache": false

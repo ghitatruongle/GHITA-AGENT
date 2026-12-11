@@ -7,6 +7,21 @@
 
 import type { ValidationReceipt } from './validation-ladder.js';
 
+/**
+ * Defence in depth: strip credential-shaped tokens from any free text that
+ * lands in a SARIF message. The scanner already masks secret evidence at the
+ * source, but SARIF is a published artifact (CI, code scanning upload) so it
+ * must not rely on the caller having done so.
+ */
+const CREDENTIAL_TOKEN = /[A-Za-z0-9_\-+/=.]{16,}/g;
+
+export function redactCredentialTokens(text: string): string {
+  return text.replace(CREDENTIAL_TOKEN, (token) =>
+    token.length <= 8 ? '[REDACTED]' : `${token.slice(0, 4)}…${token.slice(-4)}`,
+  );
+}
+
+
 // SARIF 2.1.0 Types (subset)
 
 export interface SarifLog {
@@ -115,7 +130,7 @@ export function buildSarifLog(
     return {
       ruleId: f.ruleId,
       level: SEVERITY_TO_LEVEL[f.severity] ?? 'warning',
-      message: { text: f.evidence },
+      message: { text: redactCredentialTokens(f.evidence) },
       locations: [
         {
           physicalLocation: {

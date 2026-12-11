@@ -449,7 +449,6 @@ export function MainLayout() {
             {connectedDevices.length > 0
               ? t('mainLayout.devices', {
                   count: connectedDevices.length,
-                  s: connectedDevices.length > 1 ? 's' : '',
                 })
               : serverStatus === 'listening'
                 ? t('mainLayout.listening')

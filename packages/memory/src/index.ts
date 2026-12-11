@@ -39,7 +39,7 @@ export type {
   GuardrailConfig,
 } from './guardrail/types.js';
 
-export const MEMORY_VERSION = '0.0.2-alpha';
+export const MEMORY_VERSION = '0.0.2-beta';
 
 export interface RememberInput {
   type: MemoryEntry['type'];
@@ -201,7 +201,13 @@ export type {
 export { MemoryNudgeEngine } from './nudge.js';
 export type { NudgeSuggestion, NudgeConfig, NudgePattern } from './nudge.js';
 
-export { RustMemoryAddon, cosineSimilarityJS } from './semantic/rustAddon.js';
+export {
+  RustMemoryAddon,
+  cosineSimilarityJS,
+  batchCosineScores,
+  batchCosineArgmax,
+  batchDecayScores,
+} from './semantic/rustAddon.js';
 export type {
   ChatLogEntry,
   CacheEntry,
@@ -210,6 +216,7 @@ export type {
   SemanticSearchResult,
   HybridSearchResult,
   AddonStats,
+  BatchCosineArgmaxResult,
 } from './semantic/rustAddon.js';
 
 export { MemoryCompactor } from './semantic/compact.js';

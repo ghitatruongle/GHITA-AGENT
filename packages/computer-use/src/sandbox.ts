@@ -275,6 +275,26 @@ async function runInDocker(
 async function runInLocal(code: string, config: SandboxConfig = {}): Promise<SandboxResult> {
   const { timeoutMs = 30_000, language = 'javascript', cwd, env = {} } = config;
 
+  // FAIL-CLOSED: the local fallback runs on the host, where there is no
+  // network namespace to enforce `allowNetwork: false`. Setting the
+  // GHITA_SANDBOX_NO_NETWORK marker alone would pretend isolation exists.
+  // Refuse instead — the caller must either allow network explicitly or
+  // run the Docker path that actually enforces --net=none.
+  if (!config.allowNetwork) {
+    return {
+      success: false,
+      exitCode: 1,
+      stdout: '',
+      stderr: '',
+      durationMs: 0,
+      timedOut: false,
+      killed: false,
+      error:
+        'Local sandbox fallback cannot enforce allowNetwork:false (no network isolation on host). ' +
+        'Use the Docker sandbox or set allowNetwork explicitly.',
+    };
+  }
+
   const runner = LANGUAGE_RUNNERS[language];
   if (!runner) {
     return {

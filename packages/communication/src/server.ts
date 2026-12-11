@@ -59,7 +59,10 @@ function isLanOrigin(origin?: string): boolean {
 
 const DEFAULT_CONFIG: ServerConfig = {
   port: 8080,
-  host: '0.0.0.0',
+  // Loopback by default. Serving on 0.0.0.0 is an explicit opt-in for the
+  // LAN-pairing flow; a default-off posture means a fresh install is not
+  // reachable from the coffee-shop Wi-Fi before the user does anything.
+  host: '127.0.0.1',
   cors: {
     origin: (
       origin: string | undefined,
@@ -564,7 +567,7 @@ export class CommunicationServer {
    * Get server address info
    */
   getAddress(): { host: string; port: number } {
-    return { host: this.config.host ?? '0.0.0.0', port: this.config.port };
+    return { host: this.config.host ?? '127.0.0.1', port: this.config.port };
   }
 
   /**

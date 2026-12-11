@@ -1,4 +1,49 @@
+import { loadNative } from '@ghita/native-bridge';
 import type { SemanticDedupConfig, EmbeddingProvider } from './types.js';
+
+/**
+ * Batch cosine from the `retrieval` addon (crates/retrieval), loaded through
+ * `@ghita/native-bridge` exactly like ingest's HybridRetriever. Optional: an
+ * older/absent addon build must degrade to the JS loop below with identical
+ * results, so every use is probed and guarded.
+ *
+ * Why `retrieval.cosineBatch` and NOT `memory-napi`'s
+ * `batchCosineSimilarity`: this class's JS cosine returns 0 on length
+ * mismatch (see `cosineSimilarity` below), and `cosineBatch`'s contract is
+ * the same (length mismatch or empty → 0, zero-norm → 0, f64
+ * dot/(||a||·||b||)). The memory addon's cosine uses min-length semantics
+ * (and f32), which would silently change scores for mismatched-dimension
+ * vectors — rejected here.
+ */
+interface RetrievalCosineNative {
+  cosineBatch?: (query: readonly number[], candidates: readonly (readonly number[])[]) => number[];
+}
+
+type CosineBatchFn = (
+  query: readonly number[],
+  candidates: readonly (readonly number[])[],
+) => number[];
+
+const retrievalBridge = () =>
+  loadNative<RetrievalCosineNative>('retrieval', undefined as unknown as RetrievalCosineNative);
+
+/**
+ * Probe `cosineBatch` once (modelled on ingest's `probeCosineBatch`): an impl
+ * without a callable cosineBatch, a throwing probe, or a probe result other
+ * than exactly `[1]` for `([1,0], [[1,0]])` resolves to null → the JS loop
+ * stays authoritative and unchanged.
+ */
+function probeCosineBatch(impl: RetrievalCosineNative | undefined): CosineBatchFn | null {
+  const fn = impl?.cosineBatch;
+  if (typeof fn !== 'function') return null;
+  try {
+    const probe = fn([1, 0], [[1, 0]]);
+    if (!Array.isArray(probe) || probe.length !== 1 || probe[0] !== 1) return null;
+  } catch {
+    return null;
+  }
+  return fn;
+}
 
 const DEFAULT_CONFIG: SemanticDedupConfig = {
   similarityThreshold: 0.92,
@@ -23,6 +68,12 @@ export class SemanticDedup {
   private keyIndex = new Map<string, number>(); // key → index in entries[]
   private _hits = 0;
   private _misses = 0;
+  // Lazy per-instance native probe: undefined = not probed yet, function =
+  // probed available, null = unavailable/disabled for this instance. Probed
+  // lazily (not in the constructor) so constructing a SemanticDedup never
+  // touches addon loading; after a malformed batch reply the latch flips to
+  // null so every later scan goes straight to JS.
+  private nativeCosineBatch: CosineBatchFn | null | undefined = undefined;
 
   constructor(
     private embedder: EmbeddingProvider,
@@ -46,8 +97,17 @@ export class SemanticDedup {
 
     let bestMatch: { key: string; score: number } | null = null;
 
-    for (const entry of this.entries) {
-      const score = this.cosineSimilarity(queryEmbedding, entry.embedding);
+    // Scores are precomputed for every entry (one native batch call when the
+    // addon is available) and then scanned in the exact same order as the old
+    // per-entry loop. This scan has NO early exit: it always walks all
+    // entries and keeps the highest score at/above threshold, with strict
+    // `>` so the earliest entry wins ties — so precomputing the scores
+    // cannot change which entry is selected.
+    const scores = this.cosineScores(queryEmbedding, this.entries.map((e) => e.embedding));
+    for (let i = 0; i < this.entries.length; i++) {
+      const entry = this.entries[i];
+      if (!entry) continue;
+      const score = scores[i] ?? 0;
       if (score >= this.config.similarityThreshold) {
         if (!bestMatch || score > bestMatch.score) {
           bestMatch = { key: entry.key, score };
@@ -76,8 +136,15 @@ export class SemanticDedup {
     }
 
     const results: Array<{ key: string; score: number }> = [];
-    for (const entry of this.entries) {
-      const score = this.cosineSimilarity(queryEmbedding, entry.embedding);
+    // Same batch precompute as findSimilar (see its comment): this loop also
+    // never exits early — it collects every entry at/above threshold in
+    // entries order, then sorts by score — so batching changes only how the
+    // scores are computed, never the selection or its order.
+    const scores = this.cosineScores(queryEmbedding, this.entries.map((e) => e.embedding));
+    for (let i = 0; i < this.entries.length; i++) {
+      const entry = this.entries[i];
+      if (!entry) continue;
+      const score = scores[i] ?? 0;
       if (score >= this.config.similarityThreshold) {
         results.push({ key: entry.key, score });
       }
@@ -160,8 +227,62 @@ export class SemanticDedup {
   }
 
   /**
+   * Cosine of `query` against every candidate, index-aligned with the input.
+   * Native batch (`retrieval.cosineBatch`) when probed available; the plain
+   * JS loop otherwise — `cosineSimilarity` below stays the fallback AND the
+   * semantic reference (length mismatch → 0, zero denominator → 0), matching
+   * the addon's contract exactly. A malformed native reply (wrong length /
+   * non-finite) disables the native leg for this instance and recomputes
+   * with JS, so scores never change when the addon is absent or broken.
+   */
+  private cosineScores(query: number[], candidates: number[][]): number[] {
+    const batch = this.getNativeCosineBatch();
+    if (batch) {
+      try {
+        const scores = batch(query, candidates);
+        const wellFormed =
+          Array.isArray(scores) &&
+          scores.length === candidates.length &&
+          scores.every((s) => Number.isFinite(s));
+        if (wellFormed) return scores;
+      } catch {
+        // fall through to JS
+      }
+      this.nativeCosineBatch = null;
+    }
+    return candidates.map((candidate) => this.cosineSimilarity(query, candidate));
+  }
+
+  /**
+   * Lazily probe and cache the native batch fn for this instance (see ingest
+   * `probeCosineBatch`): only a successful probe is cached as a function;
+   * null (absent/throwing/malformed) falls back to JS and is re-probed on the
+   * next scan, so a transient addon-load failure cannot disable the native
+   * path for the instance's whole lifetime. The malformed-batch latch in
+   * `cosineScores` is the only permanent disable.
+   */
+  private getNativeCosineBatch(): CosineBatchFn | null {
+    if (this.nativeCosineBatch === undefined) {
+      let probed: CosineBatchFn | null = null;
+      try {
+        probed = probeCosineBatch(retrievalBridge().impl);
+      } catch {
+        probed = null;
+      }
+      if (probed) {
+        this.nativeCosineBatch = probed;
+        return probed;
+      }
+      return null;
+    }
+    return this.nativeCosineBatch;
+  }
+
+  /**
    * Compute cosine similarity between two vectors.
-   * Returns value in range [-1, 1].
+   * Returns value in range [-1, 1]. Kept as the JS fallback and the semantic
+   * reference for the native batch contract (length mismatch → 0,
+   * zero denominator → 0).
    */
   cosineSimilarity(a: number[], b: number[]): number {
     if (a.length !== b.length) return 0;

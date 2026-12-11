@@ -1,4 +1,3 @@
-import { loadNative } from '@ghita/native-bridge';
 import type { AIProviderType, AIStreamChunk } from '@ghita/shared';
 import type { ChatMiddleware, ChatStreamMiddleware } from '../utils/middleware.js';
 import type { ChatMessage } from '../types.js';
@@ -104,38 +103,14 @@ const SECRET_PATTERNS: Array<{ name: string; regex: RegExp }> = [
 // categories against the shared secret fixture corpus).
 export const SECRET_PATTERN_CATALOG = SECRET_PATTERNS;
 
-// --- Native fast path (secscan addon) ---
-
-type SecscanNativeLike = {
-  scanFast?: (
-    content: string,
-    rules: Array<{ id: string; pattern: string; negative?: string | null }>,
-  ) => { lines?: Uint32Array } | undefined;
-};
-
-let secscanNative: SecscanNativeLike | null | undefined;
-
-function getSecscanNative(): SecscanNativeLike | null {
-  if (secscanNative !== undefined) return secscanNative;
-  try {
-    const bridge = loadNative<SecscanNativeLike>(
-      'secscan',
-      undefined as unknown as SecscanNativeLike,
-    );
-    secscanNative =
-      bridge?.native && typeof bridge.impl?.scanFast === 'function' ? bridge.impl : null;
-  } catch {
-    secscanNative = null;
-  }
-  return secscanNative ?? null;
-}
-
-// All guardrails patterns are look-around-free, so the full set runs in the
-// native one-pass pre-filter.
-const GUARDRAILS_NATIVE_RULES = SECRET_PATTERNS.map((p, i) => ({
-  id: String(i),
-  pattern: p.regex.source,
-}));
+// No native pre-filter here (đợt 8 audit): the secscan `scanFast` pass
+// compiles pattern sources WITHOUT their JS flags, so a `gi` rule such as
+// bearer_token misses uppercase input (`BEARER <token>`) and the old
+// early-return swallowed that true positive. Measured on the unified
+// baseline the native scan is also ~2.1x slower than the 7-pattern JS loop
+// on this workload (short messages / stream chunks), and `scanSecrets`
+// has no compile cache + one find_iter per rule, so neither native leg
+// wins here. The JS loop in detectSecrets() below is the only path.
 
 // --- Content Filter Patterns ---
 
@@ -182,18 +157,9 @@ function detectSecrets(
   config: SecretDetectorConfig,
 ): { detected: boolean; names: string[] } {
   if (!config.enabled) return { detected: false, names: [] };
-  // Native fast path: one combined-regex pass decides whether any known
-  // secret shape exists before paying for the per-pattern JS loop. The JS
-  // loop below stays the source of truth for which category matched.
-  const secscan = getSecscanNative();
-  if (secscan?.scanFast) {
-    try {
-      const pre = secscan.scanFast(text, GUARDRAILS_NATIVE_RULES);
-      if ((pre?.lines?.length ?? 0) === 0) return { detected: false, names: [] };
-    } catch {
-      // native unavailable or a pattern rejected by the regex crate — run JS
-    }
-  }
+  // JS loop only (see the note above the pattern catalog): no native
+  // pre-filter can early-return here without risking the uppercase
+  // false-negative and costing more than the 7 short-circuited tests.
   const names: string[] = [];
   for (const pattern of SECRET_PATTERNS) {
     pattern.regex.lastIndex = 0;

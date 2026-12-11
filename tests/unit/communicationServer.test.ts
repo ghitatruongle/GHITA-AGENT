@@ -122,7 +122,8 @@ describe('constructor', () => {
     const server = createServer();
     const addr = server.getAddress();
     expect(addr.port).toBe(8080);
-    expect(addr.host).toBe('0.0.0.0');
+    // Loopback by default — a fresh install must not be reachable from the LAN.
+    expect(addr.host).toBe('127.0.0.1');
   });
 
   it('should merge custom config with defaults', () => {
@@ -218,9 +219,9 @@ describe('getAddress()', () => {
     expect(server.getAddress()).toEqual({ host: '192.168.1.1', port: 3000 });
   });
 
-  it('should default host to 0.0.0.0 when not set in custom config', () => {
+  it('should default host to loopback when not set in custom config', () => {
     const server = createServer({ port: 8080 });
-    expect(server.getAddress().host).toBe('0.0.0.0');
+    expect(server.getAddress().host).toBe('127.0.0.1');
   });
 });
 

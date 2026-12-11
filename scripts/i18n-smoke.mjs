@@ -1,40 +1,50 @@
-// Smoke test: verify all 6 locales have same translation structure
-import { en } from '../apps/desktop/src/i18n/en.ts';
-import { vi } from '../apps/desktop/src/i18n/vi.ts';
-import { zh } from '../apps/desktop/src/i18n/zh.ts';
-import { ru } from '../apps/desktop/src/i18n/ru.ts';
-import { ja } from '../apps/desktop/src/i18n/ja.ts';
-import { ko } from '../apps/desktop/src/i18n/ko.ts';
+// Smoke test: verify all 6 locales have the same translation structure.
+// Reads the JSON dictionaries from @ghita/i18n (single source of truth).
+import { readFileSync } from 'node:fs';
+import { join, dirname } from 'node:path';
+import { fileURLToPath } from 'node:url';
 
-const locales = { en, vi, zh, ru, ja, ko };
-const newNamespaces = ['notification', 'voice', 'monitoring', 'quota', 'codeGraph'];
+const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
+const LOCALES_DIR = join(ROOT, 'packages/i18n/src/locales');
+const LOCALES = ['en', 'vi', 'zh', 'ru', 'ja', 'ko'];
+const NEW_NAMESPACES = ['notification', 'voice', 'monitoring', 'quota', 'codeGraph'];
+
+const load = (loc) => JSON.parse(readFileSync(join(LOCALES_DIR, `${loc}.json`), 'utf8'));
+const dictionaries = Object.fromEntries(LOCALES.map((l) => [l, load(l)]));
 
 let totalStrings = 0;
 let allOk = true;
 
-for (const ns of newNamespaces) {
-  const enNs = en[ns];
+for (const ns of NEW_NAMESPACES) {
+  const enNs = dictionaries.en[ns];
+  if (!enNs) {
+    console.error(`❌ en missing namespace ${ns}`);
+    allOk = false;
+    continue;
+  }
   const enKeys = Object.keys(enNs).sort();
   totalStrings += enKeys.length;
 
-  for (const [name, loc] of Object.entries(locales)) {
-    const locNs = loc[ns];
+  for (const loc of LOCALES) {
+    const locNs = dictionaries[loc][ns];
     if (!locNs) {
-      console.error(`❌ ${name} missing namespace ${ns}`);
+      console.error(`❌ ${loc} missing namespace ${ns}`);
       allOk = false;
       continue;
     }
     const locKeys = Object.keys(locNs).sort();
-    const missing = enKeys.filter(k => !locKeys.includes(k));
+    const missing = enKeys.filter((k) => !locKeys.includes(k));
     if (missing.length > 0) {
-      console.error(`❌ ${name}.${ns} missing keys: ${missing.join(', ')}`);
+      console.error(`❌ ${loc}.${ns} missing keys: ${missing.join(', ')}`);
       allOk = false;
     }
   }
 }
 
 if (allOk) {
-  console.log(`✅ All 6 locales × 5 namespaces have complete translations`);
-  console.log(`   ${totalStrings} strings × 6 locales = ${totalStrings * 6} translations`);
-  console.log(`   Strings per namespace: ${Math.round(totalStrings / 5)} avg`);
+  console.log(`✅ All ${LOCALES.length} locales × ${NEW_NAMESPACES.length} namespaces have complete translations`);
+  console.log(`   ${totalStrings} strings × ${LOCALES.length} locales = ${totalStrings * LOCALES.length} translations`);
+  console.log(`   Strings per namespace: ${Math.round(totalStrings / NEW_NAMESPACES.length)} avg`);
+} else {
+  process.exit(1);
 }

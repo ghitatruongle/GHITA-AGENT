@@ -4,6 +4,7 @@ import type { Socket } from 'socket.io-client';
 import { io } from 'socket.io-client';
 import { gcm } from '@noble/ciphers/aes.js';
 import { sha256 } from '@noble/hashes/sha2.js';
+import { pbkdf2Async } from '@noble/hashes/pbkdf2.js';
 import { SOCKET_EVENTS } from '@ghita/shared';
 import type { ConnectionState, ChatMessage } from '../types';
 import { clearAuthToken, getAuthToken, getDeviceId, saveAuthToken } from './storageService';
@@ -14,6 +15,7 @@ interface AuthTokenCipher {
   salt: string;
   nonce: string;
   payload: string;
+  iter?: number;
 }
 
 function bytesFromBase64(value: string): Uint8Array {
@@ -25,9 +27,31 @@ function bytesFromBase64(value: string): Uint8Array {
 
 /// Decrypt the device auth token sealed by the desktop with AES-256-GCM under
 /// a key derived from the pairing code (the shared pre-shared key).
-function decryptAuthToken(cipher: AuthTokenCipher, pairingCode: string): string {
-  if (cipher.v !== 1) throw new Error(`Unsupported authTokenCipher version: ${cipher.v}`);
-  const key = sha256(new TextEncoder().encode(`${pairingCode}:${cipher.salt}`));
+///
+/// v:2 (current): PBKDF2-HMAC-SHA256(password = UTF-8 pairing code,
+/// salt = 16 raw bytes, iter = cipher.iter, dkLen = 32).
+/// v:1 (legacy, old desktops): key = SHA-256(`${pairingCode}:${salt}`) where
+/// salt is the base64 string, not raw bytes — kept byte-exact.
+export async function decryptAuthToken(
+  cipher: AuthTokenCipher,
+  pairingCode: string,
+): Promise<string> {
+  let key: Uint8Array;
+  if (cipher.v === 2) {
+    const iter =
+      typeof cipher.iter === 'number' && Number.isFinite(cipher.iter) && cipher.iter > 0
+        ? Math.min(Math.floor(cipher.iter), 2_000_000)
+        : 600_000;
+    key = await pbkdf2Async(sha256, new TextEncoder().encode(pairingCode), bytesFromBase64(cipher.salt), {
+      c: iter,
+      dkLen: 32,
+    });
+  } else if (cipher.v === 1) {
+    console.warn('[SocketService] Desktop sealed the auth token with the legacy v1 scheme — update the desktop app.');
+    key = sha256(new TextEncoder().encode(`${pairingCode}:${cipher.salt}`));
+  } else {
+    throw new Error(`Unsupported authTokenCipher version: ${cipher.v}`);
+  }
   const aes = gcm(key, bytesFromBase64(cipher.nonce));
   const plaintext = aes.decrypt(bytesFromBase64(cipher.payload));
   return new TextDecoder().decode(plaintext);
@@ -539,7 +563,7 @@ export class SocketService {
     // Pairing confirmation
     this.socket.on(
       SOCKET_EVENTS.PAIR_CONFIRM,
-      (
+      async (
         data: {
           deviceName?: string;
           deviceId?: string;
@@ -558,7 +582,7 @@ export class SocketService {
             if (!this.lastPairingCode) {
               throw new Error('Pairing code unavailable — cannot decrypt the device token');
             }
-            token = decryptAuthToken(data.authTokenCipher, this.lastPairingCode);
+            token = await decryptAuthToken(data.authTokenCipher, this.lastPairingCode);
           } else if (data.authToken) {
             // Legacy desktop build that still sends the raw token.
             console.warn('[SocketService] Desktop sent a plaintext auth token — update the desktop app.');

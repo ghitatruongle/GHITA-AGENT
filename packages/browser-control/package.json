@@ -1,6 +1,6 @@
 {
   "name": "@ghita/browser-control",
-  "version": "0.0.2-alpha",
+  "version": "0.0.2-beta",
   "private": true,
   "sideEffects": false,
   "description": "Browser automation (Playwright + CloakBrowser) cho Ghita Agent",
@@ -30,6 +30,7 @@
   "dependencies": {
     "@ghita/computer-use": "workspace:*",
     "@ghita/mcp": "workspace:*",
+    "@ghita/security": "workspace:*",
     "@ghita/shared": "workspace:*",
     "@ghita/skills": "workspace:*",
     "better-sqlite3": "^12.10.0",

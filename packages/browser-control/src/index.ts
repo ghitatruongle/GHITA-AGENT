@@ -4,7 +4,7 @@ import { AIPageController } from './stagehand.js';
 import type { AIBrowserContext } from './ai-browser.js';
 import type { SchemaLike } from './stagehand.js';
 
-export const BROWSER_CONTROL_VERSION = '0.0.2-alpha';
+export const BROWSER_CONTROL_VERSION = '0.0.2-beta';
 
 export type BrowserSessionStatus = 'idle' | 'launching' | 'ready' | 'closed' | 'error';
 

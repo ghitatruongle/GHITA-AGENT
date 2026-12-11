@@ -5,7 +5,7 @@
 // Phải khớp:
 //   1. apps/desktop/src-tauri/tauri.conf.json version === phần số của APP_VERSION
 //   2. splash.html hiển thị 'v' + APP_VERSION
-//   3. i18n ×6 dùng APP_VERSION_LABEL (import từ constants)
+//   3. JSON i18n ×6 giữ {{APP_VERSION}}, context.tsx tiêm APP_VERSION_LABEL
 //   4. ChatMessages dùng APP_VERSION_LABEL
 //   5. Anti-stale: src UI không còn chuỗi hiển thị 'v0.0.0' / 'v1.2.0' / 'v1.1.5'
 //
@@ -60,16 +60,35 @@ try {
   errors.push('Không đọc được splash.html: ' + err.message);
 }
 
-// --- 4. i18n ×6 dùng APP_VERSION_LABEL ---
+// --- 4. i18n ×6 dùng placeholder version (JSON dictionaries) ---
+// Kể từ v0.0.2-alpha, chuỗi dịch nằm ở packages/i18n/src/locales/*.json và
+// KHÔNG được chứa version cứng: app.version phải là {{APP_VERSION}} để
+// context.tsx thay bằng APP_VERSION_LABEL lúc load.
+const I18N_PLACEHOLDER = '{{APP_VERSION}}';
 for (const loc of ['en', 'vi', 'zh', 'ja', 'ko', 'ru']) {
   try {
-    const s = read(join('apps/desktop/src/i18n', loc + '.ts'));
-    if (appVersion && !s.includes('version: APP_VERSION_LABEL')) {
-      errors.push(`i18n/${loc}.ts: chưa dùng APP_VERSION_LABEL cho app.version`);
+    const dict = JSON.parse(read('packages/i18n/src/locales/' + loc + '.json'));
+    if (appVersion && dict?.app?.version !== I18N_PLACEHOLDER) {
+      errors.push(
+        `i18n/${loc}.json: app.version phải là "${I18N_PLACEHOLDER}" (đang là ${JSON.stringify(dict?.app?.version)})`,
+      );
     }
   } catch (err) {
-    errors.push(`Không đọc được i18n/${loc}.ts: ${err.message}`);
+    errors.push(`Không đọc được i18n/${loc}.json: ${err.message}`);
   }
+}
+
+// context.tsx phải thật sự tiêm APP_VERSION_LABEL vào các dictionary.
+try {
+  const s = read('apps/desktop/src/i18n/context.tsx');
+  if (appVersion && !s.includes('loadDictionaries(APP_VERSION_LABEL)')) {
+    errors.push('i18n/context.tsx: chưa tiêm APP_VERSION_LABEL vào loadDictionaries');
+  }
+  if (appVersion && !s.includes('constants/version')) {
+    errors.push('i18n/context.tsx: thiếu import từ constants/version');
+  }
+} catch (err) {
+  errors.push('Không đọc được i18n/context.tsx: ' + err.message);
 }
 
 // --- 5. ChatMessages dùng APP_VERSION_LABEL ---
@@ -89,12 +108,12 @@ try {
 const stalePatterns = [/v0\.0\.0/g, /'v1\.2\.0'/g, /'v1\.1\.5'/g];
 const staleFiles = [
   'apps/desktop/public/splash.html',
-  'apps/desktop/src/i18n/en.ts',
-  'apps/desktop/src/i18n/vi.ts',
-  'apps/desktop/src/i18n/zh.ts',
-  'apps/desktop/src/i18n/ja.ts',
-  'apps/desktop/src/i18n/ko.ts',
-  'apps/desktop/src/i18n/ru.ts',
+  'packages/i18n/src/locales/en.json',
+  'packages/i18n/src/locales/vi.json',
+  'packages/i18n/src/locales/zh.json',
+  'packages/i18n/src/locales/ja.json',
+  'packages/i18n/src/locales/ko.json',
+  'packages/i18n/src/locales/ru.json',
   'apps/desktop/src/components/chat/ChatMessages.tsx',
   'apps/desktop/src/constants/version.ts',
 ];

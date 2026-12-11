@@ -8,10 +8,17 @@
 #[cfg(feature = "addon")]
 mod napi;
 
+/// Hashcash PoW mint (SHA3-256) — Rust port of the TS mint loop.
+pub mod hashcash;
 /// SARIF 2.1.0 output with sticky partialFingerprints (Track 5.2 / 8.2).
 pub mod sarif;
 /// Extended secret-detection rules (Track 8.2).
 pub mod secrets;
+/// Flags-aware secret scan mirroring TS `SecretDetector`
+/// (`packages/ai-engine/src/enterprise/secret-detection.ts`): per-rule
+/// regex with JS flags, UTF-16 spans, allowlist/min-length, mask + dedup.
+/// Regex work is behind the `addon` feature like `napi.rs`.
+pub mod secret_scan;
 
 /// One scanner rule: an id + a literal pattern + optional negative literal.
 #[derive(Debug, Clone)]

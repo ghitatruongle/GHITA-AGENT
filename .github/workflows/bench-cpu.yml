@@ -44,7 +44,7 @@ jobs:
       - name: Rust cores (cargo test)
         uses: dtolnay/rust-toolchain@master
         with:
-          toolchain: "1.99.0"
+          toolchain: '1.99.0'
       - run: cargo test --workspace
         working-directory: crates
         env:
@@ -58,8 +58,8 @@ jobs:
             napi build --cwd crates/$c --platform --release --features addon --output-dir crates/$c
           done
 
-      - name: Native benchmark
-        run: node scripts/bench-native.mjs
+      - name: Unified benchmark (JS + native, same build, min-of-9) + gate
+        run: node scripts/bench-unified.mjs --baseline
 
       - name: Upload bench reports
         if: always()
@@ -69,3 +69,4 @@ jobs:
           path: |
             docs/perf-baseline.json
             docs/perf-native.json
+            docs/perf-unified-baseline.json

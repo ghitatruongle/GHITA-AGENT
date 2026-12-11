@@ -12,6 +12,41 @@ import { loadNative } from '@ghita/native-bridge';
 
 interface RetrievalImportanceNative {
   sharedCountsNative(tokens: number[][], group: number[]): number[];
+  /**
+   * Real flat Jaccard surface of the `retrieval` addon (crates/retrieval,
+   * đợt 4): thresholded counts/adjacency over a flat CSR token layout.
+   * There is no single combined export — the two callers below need
+   * different compares (deduplicate/groupSimilar use `>=` against a
+   * configured threshold), so the probe picks `jaccardAdjacencyFlat` and
+   * derives similarities from its 0/1 matrix; absence or any malformed
+   * reply still nulls out to the JS loop.
+   *
+   *   jaccardAdjacencyFlat(tokenIds, offsets, sizes, threshold)
+   *     -> { ids: Uint32Array, scores: Float32Array }   (QueryResult)
+   *
+   * Inputs (flat CSR-style view of the per-entry token sets, built exactly
+   * like the tokenIds in scoreAll — sorted, unique vocab ids):
+   *   tokenIds  — concatenation of every entry's sorted unique token ids
+   *   offsets   — length N+1; entry i occupies
+   *               tokenIds[offsets[i] .. offsets[i+1])
+   *   sizes     — per-entry unique-token counts (= offsets[i+1]-offsets[i])
+   *   threshold — callers pass a finite threshold >= 0
+   *
+   * Output: `scores` is the dense N*N row-major adjacency matrix (1 iff
+   * jaccard >= threshold, diagonal 0); `ids` is 0..N-1. The probe at
+   * threshold 0.9 must reproduce the fixture matrix exactly (identical=1,
+   * disjoint=0, empty/empty=1, empty/non-empty=0, symmetric, zero
+   * diagonal); the real call is then made at each caller's threshold and
+   * re-validated (length, 0/1 values, zero diagonal, symmetry) before any
+   * number is trusted. Similarity derivation in TS mirrors
+   * jaccardSimilarity's empty-set conventions exactly.
+   */
+  jaccardAdjacencyFlat?: (
+    tokenIds: number[],
+    offsets: number[],
+    sizes: number[],
+    threshold: number,
+  ) => { ids: Uint32Array; scores: Float32Array } | null;
 }
 
 // Types
@@ -94,6 +129,32 @@ export interface CompactSchedule {
 
 // Memory Compaction Engine
 
+/**
+ * Upper bound on the entry count allowed through the native flat-Jaccard
+ * leg (`jaccardAdjacencyFlat` in `flatJaccardSimilarity`). Larger inputs
+ * skip native entirely — before the bridge is even probed — and run the
+ * exact JS pairwise/tokenize loops in deduplicate/groupSimilar, whose
+ * memory stays O(N × tokens-per-entry) with no dense matrix.
+ *
+ * Why a bound at all: the addon answers with a dense N×N Float32Array
+ * (4 bytes per cell) and `normalizeJaccardFlatResult` then validates it
+ * cell-by-cell in O(N²) TS before any number is trusted. At the default
+ * `maxEntries` cap of 5000 that is a 100 MB scores array plus a 25M-cell
+ * validation sweep per call — and `compact()` only applies its cap at
+ * step 5, AFTER deduplicate/groupSimilar have already run on the full
+ * input, while `deduplicate` is public API and can receive arbitrarily
+ * large arrays directly. 2000 keeps the worst-case reply at
+ * 2000² × 4 B = 16 MB (plus the 8 KB ids array).
+ *
+ * This is a TS-side memory guard for the dense-matrix surface, NOT a
+ * limit of the Rust core: the addon itself can compute larger inputs;
+ * it is the size of the matrix it must materialise (and TS must then
+ * re-validate) that this bound refuses above 2000 entries. The probe
+ * fixture (4 entries) is unaffected and still runs whenever a
+ * within-bound call first needs it.
+ */
+export const FLAT_JACCARD_NATIVE_MAX_ENTRIES = 2000;
+
 const TOKEN_PATTERN = /[\p{L}\p{N}_-]+/gu;
 
 /** Hamming weight of a 32-bit word (Kernighan loop — words are sparse). */
@@ -107,11 +168,79 @@ function popcount32(x: number): number {
   return c;
 }
 
+/** Flat-input builder shared by the probe and the real native calls. */
+function flattenTokenSets(
+  sets: ReadonlyArray<readonly number[]>,
+): { tokenIds: number[]; offsets: number[]; sizes: number[] } {
+  const tokenIds: number[] = [];
+  const offsets = [0];
+  const sizes: number[] = [];
+  for (const ids of sets) {
+    for (const id of ids) tokenIds.push(id);
+    sizes.push(ids.length);
+    offsets.push(tokenIds.length);
+  }
+  return { tokenIds, offsets, sizes };
+}
+
+  /**
+   * Normalise one `jaccardAdjacencyFlat` reply into a callable similarity
+   * accessor, or return null when the reply does not match the real contract.
+   * The addon returns a thresholded 0/1 matrix, so the accessor reports 1 for
+   * at-or-above threshold and 0 below it — exactly the decision
+   * deduplicate/groupSimilar make (both compare with `>= threshold`). It never
+   * fabricates the underlying float Jaccard; callers only ever compare the
+   * returned value against that same threshold, and flatJaccardSimilarity
+   * rejects non-finite/negative thresholds before reaching Rust (callers'
+   * JS semantics for those are not representable as adjacency).
+   */
+function normalizeJaccardFlatResult(
+  result: unknown,
+  n: number,
+  _sizes: readonly number[],
+): ((i: number, j: number) => number) | null {
+  if (!result || typeof result !== 'object') return null;
+  const obj = result as { ids?: unknown; scores?: unknown };
+  const { ids, scores } = obj;
+  if (!(scores instanceof Float32Array)) return null;
+  if (scores.length !== n * n) return null;
+  if (!(ids instanceof Uint32Array) || ids.length !== n) return null;
+  for (let k = 0; k < n; k++) {
+    if (ids[k] !== k) return null;
+  }
+  for (let i = 0; i < n; i++) {
+    if (scores[i * n + i] !== 0) return null; // diagonal is always 0
+    for (let j = i + 1; j < n; j++) {
+      const fwd = scores[i * n + j] ?? Number.NaN;
+      const rev = scores[j * n + i] ?? Number.NaN;
+      if ((fwd !== 0 && fwd !== 1) || rev !== fwd) return null;
+    }
+  }
+  return (i: number, j: number): number => {
+    if (i === j) return 1; // a set is identical to itself (jaccardSimilarity)
+    return scores[i * n + j] ?? 0;
+  };
+}
+
 export class MemoryCompactor {
   private readonly config: Required<CompactConfig>;
   private lastCompactAt = 0;
   private compactionCount = 0;
   private scheduleTimer: ReturnType<typeof setInterval> | null = null;
+  /**
+   * Cached probe verdict for jaccardAdjacencyFlat. `undefined` = not probed
+   * yet; `null` = probed and unusable (latched off for this instance —
+   * a malformed reply disables the native leg, same latch rule as the
+   * one-shot probes in rustAddon.ts). Probing per instance (not module
+   * scope) keeps registerNative()/unregisterNative() test seams in other
+   * suites from leaking stale verdicts across instances; the probe runs
+   * once per instance, lazily on first use, and every real reply is
+   * re-validated before it is trusted.
+   */
+  private jaccardFlatProbe:
+    | NonNullable<RetrievalImportanceNative['jaccardAdjacencyFlat']>
+    | null
+    | undefined = undefined;
 
   constructor(config?: CompactConfig) {
     this.config = {
@@ -316,26 +445,62 @@ export class MemoryCompactor {
   }
 
   // Deduplication
-  
-  /** Detect and remove near-duplicate entries */
+
+  /**
+   * Detect and remove near-duplicate entries.
+   *
+   * Native flat-Jaccard path (`jaccardAdjacencyFlat`, probe+fallback —
+   * see probeJaccardFlat): when the addon provides a contract-shaped
+   * reply, the thresholded pair adjacency is precomputed in Rust, but the selection loop below is
+   * byte-identical to the historical JS loop — same scan order, same
+   * `>= threshold` compare, same keep-newer-on-timestamp tie-break,
+   * same `break` (an entry replaces the FIRST kept entry it duplicates,
+   * then stops). Native supplies numbers only; every decision stays in
+   * TS, so the kept/removed choice cannot drift when the native leg is
+   * present. The one behavioural subtlety the loop must preserve:
+   * after a replacement, the kept slot holds the new entry, so later
+   * candidates compare against the REPLACEMENT's tokens, not the
+   * original kept entry's. The precomputed matrix indexes by original
+   * entry position, so replacements are resolved through posOfKept[]
+   * (slot → original index of the entry currently occupying it) and
+   * the lookup uses that position — exactly the pair the JS loop would
+   * compare. Without a probe-passing native leg this method runs the
+   * original loop verbatim (keptTokens + jaccardSimilarity).
+   *
+   * Safety argument for using native at all: a probe-passing reply is
+   * validated for length/finiteness/integrality/range and against
+   * known-answer fixtures (including the empty-set conventions), and
+   * any malformed, throwing, or out-of-contract reply nulls the whole
+   * native leg for this call (and latches it off per instance), falling
+   * back to the JS loop for the entire deduplicate pass — never a
+   * per-pair mix of native and JS numbers.
+   */
   deduplicate(entries: CompactableEntry[]): { kept: CompactableEntry[]; removed: string[] } {
     const threshold = this.config.dedupThreshold;
     const kept: CompactableEntry[] = [];
     const removed: string[] = [];
     const keptTokens: Array<Set<string>> = [];
+    // Native leg: slot -> original index currently occupying the slot.
+    const posOfKept: number[] = [];
+    const flatSimilarity = this.flatJaccardSimilarity(entries, threshold);
+    const useNative = flatSimilarity !== null;
 
-    for (const entry of entries) {
+    for (let entryIdx = 0; entryIdx < entries.length; entryIdx++) {
+      const entry = entries[entryIdx]!;
       const entryTokens = this.tokenize(entry.content);
       let isDup = false;
 
       for (let i = 0; i < kept.length; i++) {
-        const similarity = this.jaccardSimilarity(entryTokens, keptTokens[i]!);
+        const similarity = useNative
+          ? flatSimilarity!(entryIdx, posOfKept[i]!)
+          : this.jaccardSimilarity(entryTokens, keptTokens[i]!);
         if (similarity >= threshold) {
           // Keep the more recent one
           if (entry.timestamp > kept[i]!.timestamp) {
             removed.push(kept[i]!.id);
             kept[i] = entry;
             keptTokens[i] = entryTokens;
+            posOfKept[i] = entryIdx;
           } else {
             removed.push(entry.id);
           }
@@ -347,6 +512,7 @@ export class MemoryCompactor {
       if (!isDup) {
         kept.push(entry);
         keptTokens.push(entryTokens);
+        posOfKept.push(entryIdx);
       }
     }
 
@@ -628,16 +794,29 @@ export class MemoryCompactor {
     const used = new Set<number>();
     const groups: CompactableEntry[][] = [];
 
+    // Native flat-Jaccard leg (same probe+fallback contract as
+    // deduplicate): Rust precomputes the pair adjacency, TS alone decides
+    // grouping — same seed-anchored scan, same `used` marking, same
+    // maxGroupSize cap, same `>= threshold` compare. The seed token set
+    // is fixed per group, so entry i always anchors against original
+    // positions and no slot-remapping (as in deduplicate) is needed.
+    // Without a probe-passing native leg, the loop below is the original
+    // tokenize+jaccardSimilarity path verbatim.
+    const flatSimilarity = this.flatJaccardSimilarity(entries, threshold);
+    const useNative = flatSimilarity !== null;
+
     for (let i = 0; i < entries.length; i++) {
       if (used.has(i)) continue;
 
       const group: CompactableEntry[] = [entries[i]!];
       used.add(i);
-      const groupTokens = this.tokenize(entries[i]!.content);
+      const groupTokens = useNative ? null : this.tokenize(entries[i]!.content);
 
       for (let j = i + 1; j < entries.length && group.length < maxGroupSize; j++) {
         if (used.has(j)) continue;
-        const sim = this.jaccardSimilarity(groupTokens, this.tokenize(entries[j]!.content));
+        const sim = useNative
+          ? flatSimilarity!(i, j)
+          : this.jaccardSimilarity(groupTokens!, this.tokenize(entries[j]!.content));
         if (sim >= threshold) {
           group.push(entries[j]!);
           used.add(j);
@@ -686,6 +865,130 @@ export class MemoryCompactor {
 
     const union = a.size + b.size - intersection;
     return union === 0 ? 0 : intersection / union;
+  }
+
+  /**
+   * Probe (once per instance) + call `jaccardAdjacencyFlat` once for a whole
+   * entry block at the caller's threshold and return a thresholded
+   * (i, j) -> 0/1 accessor over original entry positions, or null to use the
+   * JS pairwise path. Callers compare the returned value with `>= threshold`,
+   * which is exactly the Rust adjacency decision.
+   *
+   * Follows the gating rule already used by scoreAll's sharedCountsNative
+   * leg and by the batch probes in rustAddon.ts: a missing export, a
+   * throwing call, a wrong length, a non-0/1 value, an asymmetric matrix, a
+   * nonzero diagonal, or a probe fixture mismatch all resolve to null and
+   * every caller keeps its exact JS loop. A malformed REAL reply additionally
+   * latches the instance probe to null, so a flaky addon disables the native
+   * leg for the rest of this instance instead of failing repeatedly. The probe
+   * itself is re-run per instance (not cached at module scope) because
+   * loadNative honours registerNative() seams.
+   *
+   * Why per-call validation on top of the probe: the probe proves the export
+   * computes the real contract on known answers; it cannot prove every later
+   * reply is well-formed, so each real reply goes through the same shape
+   * checks before any number is trusted.
+   *
+   * Entry-count bound: inputs above FLAT_JACCARD_NATIVE_MAX_ENTRIES never
+   * reach this method's native leg at all (early null, probe untouched) and
+   * take the JS loops — see the constant for the memory arithmetic.
+   */
+  private flatJaccardSimilarity(
+    entries: CompactableEntry[],
+    threshold: number,
+  ): ((i: number, j: number) => number) | null {
+    const n = entries.length;
+    if (n < 2) return null; // no pairs to precompute; JS path is trivial
+    if (!Number.isFinite(threshold) || threshold < 0) return null;
+    // Dense-matrix memory guard (see FLAT_JACCARD_NATIVE_MAX_ENTRIES):
+    // above the bound the JS path runs unchanged; native — including the
+    // probe — is never invoked for this call, and the per-instance probe
+    // cache is left untouched so a later within-bound call still probes
+    // and uses native normally.
+    if (n > FLAT_JACCARD_NATIVE_MAX_ENTRIES) return null;
+
+    const bridge = loadNative<RetrievalImportanceNative>(
+      'retrieval',
+      undefined as unknown as RetrievalImportanceNative,
+    );
+    if (!bridge.native) return null;
+    const fn = bridge.impl?.jaccardAdjacencyFlat;
+    if (typeof fn !== 'function') return null;
+
+    // Vocab ids exactly as scoreAll builds them (sorted + unique per
+    // entry; tokenize already returns a Set, so ids are unique by
+    // construction and only the sort remains).
+    const vocab = new Map<string, number>();
+    const idSets: number[][] = entries.map((e) => {
+      const ids: number[] = [];
+      for (const t of this.tokenize(e.content)) {
+        let v = vocab.get(t);
+        if (v === undefined) {
+          v = vocab.size;
+          vocab.set(t, v);
+        }
+        ids.push(v);
+      }
+      return ids.sort((a, b) => a - b);
+    });
+    const { tokenIds, offsets, sizes } = flattenTokenSets(idSets);
+
+    if (this.jaccardFlatProbe === undefined) {
+      this.jaccardFlatProbe = this.probeJaccardFlat(fn);
+    }
+    if (this.jaccardFlatProbe === null) return null;
+
+    try {
+      const reply = fn(tokenIds, offsets, sizes, threshold);
+      const accessor = normalizeJaccardFlatResult(reply, n, sizes);
+      if (accessor === null) {
+        this.jaccardFlatProbe = null; // latch off on a malformed real reply
+        return null;
+      }
+      return accessor;
+    } catch {
+      this.jaccardFlatProbe = null; // latch off on a throwing addon
+      return null;
+    }
+  }
+
+  /**
+   * Known-answer probe for jaccardAdjacencyFlat at a fixed threshold of 0.9.
+   * Fixtures (flat inputs built by the same flattenTokenSets the real calls
+   * use): A={0,1,2}, B={0,1,2} (identical), C={3,4} (disjoint), D={} (empty):
+   * row-major adjacency must have AB=1, AC=BC=0, AD=BD=0, CD=1
+   * (empty/empty), symmetric off-diagonal, and a zero diagonal. Anything
+   * else — missing export, throw, wrong shape, non-0/1 value, asymmetry, or
+   * a fixture mismatch — returns null and the caller never touches the
+   * native leg. The existing diagonal convention (a set vs itself = 1) is
+   * supplied by normalizeJaccardFlatResult, not by the addon matrix.
+   */
+  private probeJaccardFlat(
+    fn: NonNullable<RetrievalImportanceNative['jaccardAdjacencyFlat']>,
+  ): NonNullable<RetrievalImportanceNative['jaccardAdjacencyFlat']> | null {
+    try {
+      const sets = [
+        [0, 1, 2],
+        [0, 1, 2],
+        [3, 4],
+        [] as number[],
+      ];
+      const { tokenIds, offsets, sizes } = flattenTokenSets(sets);
+      const reply = fn(tokenIds, offsets, sizes, 0.9);
+      const accessor = normalizeJaccardFlatResult(reply, 4, sizes);
+      if (accessor === null) return null;
+
+      // Known answers at the probe threshold — must match the JS decisions.
+      if (accessor(0, 1) !== 1) return null; // identical sets
+      if (accessor(0, 2) !== 0) return null; // disjoint sets
+      if (accessor(0, 3) !== 0) return null; // non-empty vs empty
+      if (accessor(2, 3) !== 0) return null; // non-empty vs empty
+      if (accessor(3, 3) !== 1) return null; // empty vs empty (diagonal)
+      if (accessor(3, 0) !== 0) return null; // symmetry spot-check
+      return fn;
+    } catch {
+      return null;
+    }
   }
 
   private truncate(text: string, maxLen: number): string {

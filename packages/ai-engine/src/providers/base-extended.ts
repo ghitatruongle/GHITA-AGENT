@@ -47,6 +47,16 @@ export function defineVendor(
       return spec.capabilities;
     }
 
+    // T2-H5: route fetch signal through BaseProvider.getFetchSignal (protected)
+    // via the same cast pattern as the other helpers above.
+    private getFetchSignal(options?: ChatOptions): AbortSignal | undefined {
+      return (
+        this as unknown as {
+          getFetchSignal: (o?: { signal?: AbortSignal }) => AbortSignal | undefined;
+        }
+      ).getFetchSignal(options);
+    }
+
     async isReady(): Promise<boolean> {
       if (spec.authScheme === 'none') return true;
       return (
@@ -78,7 +88,7 @@ export function defineVendor(
         method: 'POST',
         headers,
         body: JSON.stringify(body),
-        signal: options?.signal,
+        signal: this.getFetchSignal(options),
       });
       if (!response.ok) {
         const error = await response.text();
@@ -152,7 +162,7 @@ export function defineVendor(
         method: 'POST',
         headers: this.buildVendorHeaders(apiKey),
         body: JSON.stringify(body),
-        signal: options?.signal,
+        signal: this.getFetchSignal(options),
       });
       if (!response.ok) {
         const error = await response.text();

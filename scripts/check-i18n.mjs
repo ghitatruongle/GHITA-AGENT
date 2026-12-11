@@ -10,14 +10,14 @@ import { fileURLToPath } from 'node:url';
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(__dirname, '..');
 
-// Desktop language files
+// Desktop language files — JSON since v0.0.2-alpha (single source of truth).
 const DESKTOP_LANGS = {
-  en: 'apps/desktop/src/i18n/en.ts',
-  vi: 'apps/desktop/src/i18n/vi.ts',
-  zh: 'apps/desktop/src/i18n/zh.ts',
-  ru: 'apps/desktop/src/i18n/ru.ts',
-  ja: 'apps/desktop/src/i18n/ja.ts',
-  ko: 'apps/desktop/src/i18n/ko.ts',
+  en: 'packages/i18n/src/locales/en.json',
+  vi: 'packages/i18n/src/locales/vi.json',
+  zh: 'packages/i18n/src/locales/zh.json',
+  ru: 'packages/i18n/src/locales/ru.json',
+  ja: 'packages/i18n/src/locales/ja.json',
+  ko: 'packages/i18n/src/locales/ko.json',
 };
 
 // Mobile language files
@@ -31,12 +31,29 @@ const MOBILE_LANGS = {
 };
 
 /**
- * Extract all nested key paths from a TypeScript i18n file.
- * Parses lines like `keyName: 'value'` or `section: {` to build
- * dot-separated paths (e.g., "common.save", "marketplace.plugins").
+ * Extract all nested key paths from a language file.
+ *
+ * Desktop dictionaries are JSON since v0.0.2-alpha, so they are parsed for real
+ * instead of scanned line-by-line. Mobile still ships TypeScript dictionaries,
+ * which keep the line-based fallback (the regex would choke on JSON braces).
  */
 function extractKeys(filePath) {
-  const content = fs.readFileSync(path.resolve(ROOT, filePath), 'utf-8');
+  const absPath = path.resolve(ROOT, filePath);
+
+  if (filePath.endsWith('.json')) {
+    const keys = new Set();
+    const walk = (node, prefix) => {
+      for (const [key, value] of Object.entries(node)) {
+        const fullPath = prefix ? `${prefix}.${key}` : key;
+        if (value !== null && typeof value === 'object') walk(value, fullPath);
+        else keys.add(fullPath);
+      }
+    };
+    walk(JSON.parse(fs.readFileSync(absPath, 'utf-8')), '');
+    return keys;
+  }
+
+  const content = fs.readFileSync(absPath, 'utf-8');
   const lines = content.split('\n');
   const keys = new Set();
   const stack = []; // section stack

@@ -17,6 +17,9 @@ import {
 } from '../standard-request.js';
 import type { ProviderCapabilities } from './types.js';
 
+/** Default per-request timeout (T2-H5) when neither caller signal nor config timeoutMs applies. */
+export const DEFAULT_PROVIDER_TIMEOUT_MS = 60_000;
+
 export abstract class BaseProvider implements AIProvider {
   abstract readonly type: AIProviderType;
   abstract readonly name: string;
@@ -106,6 +109,42 @@ export abstract class BaseProvider implements AIProvider {
 
   protected getBaseUrl(): string | undefined {
     return this.config.baseUrl;
+  }
+
+  /**
+   * T2-H5: effective fetch signal for every provider request.
+   *
+   * Priority: caller `options.signal` (returned untouched — fallbackManager /
+   * agentAbortController already impose their own timeout/abort) >
+   * `config.timeoutMs` when finite and > 0 > DEFAULT_PROVIDER_TIMEOUT_MS.
+   *
+   * NOTE (ProviderConfig gốc chưa có timeoutMs — đọc qua local intersection
+   * type tại chỗ; tướng sẽ thêm `timeoutMs?: number` vào types.ts gốc sau):
+   *   (this.config as ProviderConfig & { timeoutMs?: number }).timeoutMs
+   *
+   * WARNING — streaming trade-off (chốt ở đợt này, giống custom.ts cũ):
+   * AbortSignal.timeout applies to the WHOLE request/stream, so a valid
+   * stream longer than the timeout WILL be cut. Callers needing a longer
+   * budget must pass their own `options.signal` or set `timeoutMs` in config.
+   * No idle-timeout complexity here by design.
+   *
+   * If `AbortSignal.timeout` is unavailable (old runtime), returns
+   * `options?.signal` (or undefined) exactly as before.
+   */
+  protected getFetchSignal(options?: { signal?: AbortSignal }): AbortSignal | undefined {
+    if (options?.signal) return options.signal;
+    if (
+      typeof AbortSignal === 'undefined' ||
+      typeof AbortSignal.timeout !== 'function'
+    ) {
+      return undefined;
+    }
+    const configured = (this.config as ProviderConfig & { timeoutMs?: number }).timeoutMs;
+    const timeout =
+      typeof configured === 'number' && Number.isFinite(configured) && configured > 0
+        ? configured
+        : DEFAULT_PROVIDER_TIMEOUT_MS;
+    return AbortSignal.timeout(timeout);
   }
 
   /** Wire-format family this provider speaks. Override in non-OpenAI wires. */

@@ -267,4 +267,4 @@ export class ScreenPreviewBudget {
   }
 }
 
-export const RESOURCE_BUDGET_VERSION = '0.0.2-alpha';
+export const RESOURCE_BUDGET_VERSION = '0.0.2-beta';

@@ -6,6 +6,13 @@ export interface FetchResponse {
   statusCode: number;
 }
 
+// Maximum redirects followed per fetch, so a single fetch() makes at most
+// 1 + MAX_REDIRECTS requests in total (the initial request plus up to this
+// many redirect hops).
+export const MAX_REDIRECTS = 5;
+
+const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
+
 // A prompt-injected agent must not be able to pivot web_fetch into loopback
 // services, private LAN hosts, or cloud metadata endpoints. Hostnames are
 // resolved and every A/AAAA record is checked; DNS rebinding is mitigated by
@@ -69,27 +76,57 @@ export async function assertSafeFetchUrl(rawUrl: string): Promise<{ url: URL; ip
 export class WebFetchTool {
   
   async fetch(url: string): Promise<FetchResponse> {
-    
-    const { url: parsedUrl, ip } = await assertSafeFetchUrl(url);
-    const init = {
-      signal: AbortSignal.timeout(10000),
-      headers: {
-        'User-Agent': 'GHITA-Coding-Agent/0.1.0',
-        // Pin the resolved IP so a DNS rebinding attacker cannot swap the
-        // address after our validation. The Host header preserves the
-        // original hostname for virtual-hosted services.
-        Host: parsedUrl.host,
-      },
-      // undici's fetch accepts a custom lookup; the URL keeps the hostname so
-      // TLS SNI and the Host header stay correct while resolution is pinned.
-      lookup: (
-        _hostname: string,
-        _options: unknown,
-        callback: (err: Error | null, address: string) => void,
-      ) => callback(null, ip),
-    } as RequestInit;
-    const response = await globalThis.fetch(parsedUrl.toString(), init);
+    // Manual redirect handling: fetch follows redirects by default, but the
+    // per-URL DNS pinning/Host header below are only valid for the hop they
+    // were computed for. An open redirect could otherwise bounce us to a
+    // private/internal host that was never re-validated (SSRF via redirect),
+    // so every hop is re-validated and re-pinned here. This tool only ever
+    // issues GET requests, so redirects just re-target the same GET.
+    // A single timeout signal is shared by every hop, keeping the total
+    // budget at 10s regardless of how many redirects are followed.
+    const signal = AbortSignal.timeout(10000);
+    let currentUrl = url;
+    let response: Response | undefined;
+    for (let redirectCount = 0; ; redirectCount++) {
+      const { url: parsedUrl, ip } = await assertSafeFetchUrl(currentUrl);
+      const init = {
+        redirect: 'manual',
+        signal,
+        headers: {
+          'User-Agent': 'GHITA-Coding-Agent/0.1.0',
+          // Pin the resolved IP so a DNS rebinding attacker cannot swap the
+          // address after our validation. The Host header preserves the
+          // original hostname for virtual-hosted services.
+          Host: parsedUrl.host,
+        },
+        // undici's fetch accepts a custom lookup; the URL keeps the hostname so
+        // TLS SNI and the Host header stay correct while resolution is pinned.
+        lookup: (
+          _hostname: string,
+          _options: unknown,
+          callback: (err: Error | null, address: string) => void,
+        ) => callback(null, ip),
+      } as RequestInit;
+      response = await globalThis.fetch(parsedUrl.toString(), init);
 
+      if (!REDIRECT_STATUSES.has(response.status)) break;
+      const location = response.headers.get('location');
+      // Redirect status without a Location: fall through and let the !ok
+      // handling below report it as a failed fetch, rather than following.
+      if (!location) break;
+      if (redirectCount >= MAX_REDIRECTS) {
+        await response.body?.cancel().catch(() => {});
+        throw new Error(`Too many redirects (max ${MAX_REDIRECTS})`);
+      }
+      // Release the redirect response body (without reading it) so the
+      // socket is freed before the next hop.
+      await response.body?.cancel().catch(() => {});
+      currentUrl = new URL(location, parsedUrl).toString();
+    }
+
+    if (!response) {
+      throw new Error('Fetch failed: no response');
+    }
     if (!response.ok) {
       throw new Error(`Fetch failed: ${response.status} ${response.statusText}`);
     }

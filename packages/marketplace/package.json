@@ -1,6 +1,6 @@
 {
   "name": "@ghita/marketplace",
-  "version": "0.0.2-alpha",
+  "version": "0.0.2-beta",
   "private": true,
   "sideEffects": false,
   "description": "Plugin marketplace: install, uninstall, update, dependency resolution, lockfile",

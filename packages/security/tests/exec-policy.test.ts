@@ -31,6 +31,13 @@ describe('command parsing', () => {
     expect(parseSegment('/usr/bin/git status').binary).toBe('git');
     expect(parseSegment('git').binary).toBe('git');
   });
+
+  it('skips leading env assignments when identifying the binary', () => {
+    expect(parseSegment('FOO=bar rm -rf /').binary).toBe('rm');
+    expect(parseSegment('FOO="bar baz" git status').binary).toBe('git');
+    expect(parseSegment('FOO=bar').binary).toBe('');
+    expect(parseSegment('echo FOO=bar').binary).toBe('echo');
+  });
 });
 
 describe('checkCommand — default rules', () => {
@@ -72,6 +79,48 @@ describe('checkCommand — default rules', () => {
     const verdict = checkCommand('git push --force-with-lease origin main; git push --force');
     expect(verdict.decision).toBe('deny');
     expect(verdict.matchedRule?.id).toBe('git-force-push');
+  });
+
+  it('denies env-prefixed destructive commands (prefix is not the binary)', () => {
+    expect(checkCommand('FOO=bar rm -rf /').decision).toBe('deny');
+    expect(checkCommand('FOO=bar rm -rf /').matchedRule?.id).toBe('rm-root-recursive');
+    expect(checkCommand('FOO="bar baz" rm -rf /').decision).toBe('deny');
+    expect(checkCommand('FOO=bar git push --force').decision).toBe('deny');
+  });
+
+  it('does not change verdicts for env-prefixed ordinary commands', () => {
+    expect(checkCommand('FOO=bar echo hi').decision).toBe('allow');
+    expect(checkCommand('FOO=bar').decision).toBe('allow');
+  });
+
+  it('finds the real git subcommand behind -c/-C global flags', () => {
+    expect(checkCommand('git -c core.pager=cat push --force').decision).toBe('deny');
+    expect(checkCommand('git -c core.pager=cat push --force').matchedRule?.id).toBe(
+      'git-force-push',
+    );
+    expect(checkCommand('git -C /tmp/x push --force').decision).toBe('deny');
+    expect(checkCommand('git -c a=b -c c=d push --force-with-lease').decision).toBe('ask');
+    expect(checkCommand('git -c core.pager=cat status').decision).toBe('allow');
+    expect(checkCommand('git -c core.pager=cat').decision).toBe('allow');
+  });
+
+  it('never returns plain allow for command substitution', () => {
+    expect(checkCommand('echo $(rm -rf /)').decision).toBe('ask');
+    expect(checkCommand('echo `whoami`').decision).toBe('ask');
+    expect(checkCommand('echo "$HOME"').decision).toBe('allow');
+    expect(checkCommand("echo '$(not run)'").decision).toBe('allow');
+    // A real deny on the outer segment still wins over the substitution ask.
+    expect(checkCommand('rm -rf / # $(x)').decision).toBe('deny');
+  });
+
+  it('keeps plain commands at their pre-patch verdicts (regression list)', () => {
+    expect(checkCommand('git push origin main').decision).toBe('allow');
+    expect(checkCommand('git status').decision).toBe('allow');
+    expect(checkCommand('git commit -m "push --force"').decision).toBe('allow');
+    expect(checkCommand('echo hi').decision).toBe('allow');
+    expect(checkCommand('docker run -it alpine').decision).toBe('allow');
+    expect(checkCommand('rm file.txt').decision).toBe('allow');
+    expect(checkCommand('git push --force-with-lease origin main').decision).toBe('ask');
   });
 });
 

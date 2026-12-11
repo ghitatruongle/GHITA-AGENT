@@ -30,6 +30,33 @@ const DEFAULT_SHELL_TIMEOUT_MS = 10_000;
 const DEFAULT_HTTP_TIMEOUT_MS = 5_000;
 const DEFAULT_MAX_DEPTH = 2;
 
+// T2-H9: shell-hook stdout is accumulated into hook decisions, but unbounded
+// — a chatty/malicious hook could OOM the host. 1 MiB is far beyond any
+// legitimate decision payload (a `{"decision":…}` line) while bounding
+// memory; past the cap we stop accumulating but keep draining the pipe so
+// the child never blocks, and flag truncation on the outcome. Exported for
+// tests asserting the cap.
+export const HOOK_STDOUT_MAX_BYTES = 1024 * 1024;
+const HOOK_STDOUT_TRUNCATION_MARKER = `[stdout truncated at ${HOOK_STDOUT_MAX_BYTES} bytes]`;
+
+/**
+ * Hard-kill a spawned child. `child.kill('SIGKILL')` on win32 is only an
+ * unconditional terminate of the immediate process (no real SIGKILL, no
+ * tree), so mirror workspace-tools' taskkill fallback to take the whole
+ * tree down; POSIX gets a real SIGKILL.
+ */
+function killChildHard(child: ReturnType<typeof spawn>): void {
+  try {
+    if (process.platform === 'win32' && child.pid) {
+      spawn('taskkill', ['/F', '/T', '/PID', String(child.pid)], { windowsHide: true });
+    } else {
+      child.kill('SIGKILL');
+    }
+  } catch {
+    /* ignore if already exited */
+  }
+}
+
 function toolMatches(pattern: string | undefined, tool: string | undefined): boolean {
   if (!pattern) return true;
   if (!tool) return false;
@@ -266,26 +293,61 @@ export class HookManager {
         windowsHide: true,
       });
       let stdout = '';
+      let stdoutBytes = 0;
+      let stdoutTruncated = false;
       let settled = false;
+      // Append the cap marker once, the first time the cap is exceeded, so
+      // close-path consumers (exit-2 reason, decision JSON) see the same
+      // truncation signal as the outcome error field.
+      const noteTruncation = () => {
+        if (!stdoutTruncated) {
+          stdoutTruncated = true;
+          stdout += HOOK_STDOUT_TRUNCATION_MARKER;
+        }
+      };
+      const truncationSuffix = () =>
+        stdoutTruncated ? `; ${HOOK_STDOUT_TRUNCATION_MARKER}` : '';
       const finish = (outcome: HookActionOutcome) => {
         if (settled) return;
         settled = true;
         clearTimeout(timer);
-        resolve(outcome);
+        // Annotate error-bearing outcomes (timeout / spawn error / non-zero
+        // exit) with the truncation signal; error-less outcomes keep their
+        // exact shape (stdout itself already ends with the marker).
+        resolve(
+          stdoutTruncated && outcome.error
+            ? { ...outcome, error: `${outcome.error}${truncationSuffix()}` }
+            : outcome,
+        );
       };
-      const timer = setTimeout(
-        () =>
-          finish({
-            ruleId: rule.id,
-            ok: false,
-            decision: 'allow',
-            durationMs: this.now() - started,
-            error: `timeout after ${timeoutMs}ms`,
-          }),
-        timeoutMs,
-      );
+      const timer = setTimeout(() => {
+        // T2-H9: a hung hook must not outlive its timeout — kill the child
+        // tree instead of only resolving, or orphans pile up per tool-call.
+        killChildHard(child);
+        finish({
+          ruleId: rule.id,
+          ok: false,
+          decision: 'allow',
+          durationMs: this.now() - started,
+          error: `timeout after ${timeoutMs}ms`,
+        });
+      }, timeoutMs);
       child.stdout.on('data', (chunk: Buffer) => {
-        stdout += chunk.toString('utf8');
+        // Keep draining past the cap (drop bytes) so the child never blocks
+        // on a full pipe; byte-exact accumulation under the cap (T2-H9).
+        if (stdoutBytes >= HOOK_STDOUT_MAX_BYTES) {
+          if (chunk.length > 0) noteTruncation();
+          return;
+        }
+        const room = HOOK_STDOUT_MAX_BYTES - stdoutBytes;
+        if (chunk.length <= room) {
+          stdoutBytes += chunk.length;
+          stdout += chunk.toString('utf8');
+        } else {
+          stdout += chunk.subarray(0, room).toString('utf8');
+          stdoutBytes = HOOK_STDOUT_MAX_BYTES;
+          noteTruncation();
+        }
       });
       child.on('error', (err) =>
         finish({

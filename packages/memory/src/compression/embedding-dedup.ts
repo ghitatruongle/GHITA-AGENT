@@ -6,7 +6,10 @@ import type {
   EmbeddingDedupConfig,
   EmbeddingProvider,
 } from './types.js';
-import { cosineSimilarityJS } from '../semantic/rustAddon.js';
+import {
+  batchCosineArgmax,
+  type BatchCosineArgmaxFn,
+} from '../semantic/rustAddon.js';
 
 // Embedding Dedup Engine
 
@@ -128,22 +131,26 @@ export class EmbeddingDedup {
 
   /**
    * Find the most-similar entry already in the index.
-   * Returns null if the index is empty.
+   * Returns null if the index is empty. One native batch reduce when the
+   * addon provides it; the strict-> JS scan (earliest wins ties) otherwise.
+   * `nativeImpl` is a test seam only (see batchCosineArgmax).
    */
-  findSimilar(embedding: number[]): { id: string; similarity: number } | null {
-    let bestId: string | null = null;
-    let bestScore = -1;
-
+  findSimilar(
+    embedding: number[],
+    nativeImpl?: BatchCosineArgmaxFn | null,
+  ): { id: string; similarity: number } | null {
+    // Snapshot keys/vectors in Map insertion order — the order the old
+    // `for ([id, vec] of this.index)` scan (and its tie-break) used.
+    const ids: string[] = [];
+    const vectors: number[][] = [];
     for (const [id, vec] of this.index) {
-      const score = cosineSimilarityJS(embedding, vec);
-      if (score > bestScore) {
-        bestScore = score;
-        bestId = id;
-      }
+      ids.push(id);
+      vectors.push(vec);
     }
-
-    if (bestId === null) return null;
-    return { id: bestId, similarity: bestScore };
+    const { index, score } = batchCosineArgmax(embedding, vectors, nativeImpl);
+    const bestId = index >= 0 ? ids[index] : undefined;
+    if (bestId === undefined) return null;
+    return { id: bestId, similarity: score };
   }
 
   /** Get a snapshot of the index size. */

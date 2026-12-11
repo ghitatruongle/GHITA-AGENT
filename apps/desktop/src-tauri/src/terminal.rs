@@ -8,7 +8,8 @@
 //
 // This module keeps the Tauri contract — frontend Terminal.tsx is untouched:
 //   - Tauri invoke commands: terminal_create, terminal_write,
-//     terminal_resize, terminal_kill, terminal_list
+//     terminal_resize, terminal_kill (terminal_list was removed in T5:
+//     zero callers in apps/desktop/src and packages — see report)
 //   - Emitted Tauri events: "terminal-data", "terminal-exit"
 // ==============================================================================
 
@@ -16,6 +17,7 @@ use ghita_pty::{PtyEventSink, PtyExitStatus, PtyManager, SessionInfo, SpawnOptio
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use tauri::{AppHandle, Emitter};
+use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
 
 // ---------------------------------------------------------------------------
 // Public types (frontend contract — do not rename)
@@ -114,6 +116,10 @@ impl TerminalManager {
     fn kill_session(&self, id: &str) {
         self.inner.kill_session(id);
     }
+
+    fn list(&self) -> Vec<TerminalSessionInfo> {
+        self.inner.list().into_iter().map(session_info).collect()
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -121,7 +127,7 @@ impl TerminalManager {
 // ---------------------------------------------------------------------------
 
 #[tauri::command]
-pub fn terminal_create(
+pub async fn terminal_create(
     id: String,
     shell_type: Option<String>,
     cols: Option<u16>,
@@ -149,6 +155,28 @@ pub fn terminal_create(
         }
     }
 
+    // Audit src-tauri #3 (safe default): gate interactive terminal creation
+    // behind an approval dialog, consistent with execute_approved_command (which
+    // gates one-shot commands). A compromised renderer calling terminal_create
+    // would otherwise get an interactive shell (RCE) with no user consent — and
+    // interactive typing bypasses execute_approved_command's per-command gate.
+    // computer_*/mobile_adb_* stay UNGATED by design (core features); this scopes
+    // the gate to terminal_create. async + blocking_show mirrors the proven
+    // execute_approved_command dialog path (modal runs off the main thread).
+    let approved = app_handle
+        .dialog()
+        .message(format!(
+            "Allow GHITA to open an interactive terminal?\n\nShell: {requested_shell}\nWorking dir: {}",
+            cwd.as_deref().filter(|d| !d.trim().is_empty()).unwrap_or("(default)")
+        ))
+        .title("Approve terminal session")
+        .kind(MessageDialogKind::Warning)
+        .buttons(MessageDialogButtons::OkCancel)
+        .blocking_show();
+    if !approved {
+        return Err("Explicit user approval is required to open a terminal.".to_string());
+    }
+
     // Kill existing session with same id
     state.kill_session(&id);
 
@@ -162,6 +190,10 @@ pub fn terminal_create(
         // ConPTY ignores pixel hints; cell size drives the layout.
         pixel_width: 0,
         pixel_height: 0,
+        // The crate starts from a clean environment and re-adds only a shell
+        // allowlist (see `crates/pty`), so GHITA's own credentials never reach
+        // the interactive terminal.
+        env: None,
     };
 
     let sink = Arc::new(TauriSink {
@@ -213,11 +245,6 @@ pub fn terminal_kill(id: String, state: tauri::State<'_, TerminalManager>) -> Re
     Ok(())
 }
 
-#[tauri::command]
-pub fn terminal_list(state: tauri::State<'_, TerminalManager>) -> Vec<TerminalSessionInfo> {
-    state.inner.list().into_iter().map(session_info).collect()
-}
-
 // ---------------------------------------------------------------------------
 // Unit tests (adapter-level; PTY core tests live in crates/pty)
 // ---------------------------------------------------------------------------
@@ -230,6 +257,7 @@ mod tests {
     fn test_terminal_manager_new() {
         let mgr = TerminalManager::new();
         assert!(mgr.inner.list().is_empty());
+        assert!(mgr.list().is_empty());
     }
 
     #[test]

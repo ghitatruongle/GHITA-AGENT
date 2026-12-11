@@ -6,9 +6,6 @@
 
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
-import { writeFile, mkdtemp, rm } from 'node:fs/promises';
-import { join } from 'node:path';
-import { tmpdir } from 'node:os';
 
 const execFileAsync = promisify(execFile);
 
@@ -118,8 +115,10 @@ export class MobileAdbOperator {
       const state =
         (['device', 'unauthorized', 'offline'] as const).find((s) => s === stateRaw) ?? 'unknown';
       const product = parts.find((p) => p.startsWith('product:'))?.split(':')[1];
-      const transport = parts.find((p) => p.startsWith('transport_id:')) ? 'usb' : 'usb';
-      devices.push({ serial, state, product, transport: transport as 'usb' | 'tcp' });
+      // `adb devices -l` only reports a numeric `transport_id` (always USB);
+      // a TCP device is identified by its `host:port` serial instead.
+      const transport: 'usb' | 'tcp' = /:\d+$/.test(serial) ? 'tcp' : 'usb';
+      devices.push({ serial, state, product, transport });
     }
     return devices;
   }
@@ -226,21 +225,25 @@ export class MobileAdbOperator {
         return;
       }
       case 'pinch': {
-        // Pinch = two sequential swipes (execFile cannot run background processes)
+        // True multi-touch pinch needs `input motionevent` sequences that
+        // standard `adb shell input` cannot express; two mirrored swipes are
+        // the documented approximation. Zoom-in moves both fingers inward,
+        // zoom-out moves them outward.
         const distance = action.distance ?? 100;
         const cx = action.x;
         const cy = action.y;
         const zoomOut = action.zoom === 'out';
-        const factor = zoomOut ? -1 : 1;
+        const startOffset = zoomOut ? 0 : distance;
+        const endOffset = zoomOut ? distance : 0;
         await runAdb(this.adbPath, [
           '-s',
           dev,
           'shell',
           'input',
           'swipe',
-          String(cx - distance),
+          String(cx - startOffset),
           String(cy),
-          String(cx - distance * factor),
+          String(cx - endOffset),
           String(cy),
           '300',
         ]);
@@ -250,9 +253,9 @@ export class MobileAdbOperator {
           'shell',
           'input',
           'swipe',
-          String(cx + distance),
+          String(cx + startOffset),
           String(cy),
-          String(cx + distance * factor),
+          String(cx + endOffset),
           String(cy),
           '300',
         ]);
@@ -306,11 +309,16 @@ export class MobileAdbOperator {
   }
 }
 
-// ----- Tauri Command Bridge (frontend-callable) -----
+// ----- Node-side fallbacks shaped like the Tauri results (NOT Tauri commands) -----
 
 /**
- * Tauri command shape — frontend calls invoke('mobile_adb_<cmd>', { ... }).
- * These wrappers marshal errors into Tauri-compatible responses.
+ * Node execFile fallbacks for server-side/test consumers. These are NOT the
+ * frontend Tauri commands: the renderer calls the real Rust commands
+ * `mobile_adb_list_devices` / `mobile_adb_screenshot` / `mobile_adb_tap`
+ * (apps/desktop/src-tauri/src/mobile_adb.rs, via MobileScreen.tsx), which
+ * return the raw payload (device array / data-URL string / void). These
+ * wrappers instead marshal errors into `{ ok, data?, error? }` for Node
+ * callers and must not be wired to `invoke('mobile_adb_*')`.
  */
 export interface TauriCommandResult<T> {
   ok: boolean;
@@ -378,6 +386,3 @@ export async function tauriSwipe(
     return { ok: false, error: err instanceof Error ? err.message : String(err) };
   }
 }
-
-/** Suppress unused import warnings */
-export const _internal = { execFile, writeFile, mkdtemp, rm, join, tmpdir, execFileAsync, runAdb };

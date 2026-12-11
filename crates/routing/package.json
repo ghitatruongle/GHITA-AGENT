@@ -1,0 +1,10 @@
+{
+  "name": "@ghita/routing-native",
+  "version": "0.0.1",
+  "private": true,
+  "description": "ghita-routing napi addon — model-router scoring core (task detection + recommendation ranking), native-first with JS fallback in the TS layer",
+  "napi": {
+    "name": "routing",
+    "triples": {}
+  }
+}

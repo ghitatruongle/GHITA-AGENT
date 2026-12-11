@@ -35,7 +35,6 @@ Danh sách tất cả packages trong monorepo.
 | `@ghita/monitoring`   | Error tracking, performance tracing, alerts  | 32    |
 | `@ghita/quotas`       | Rate limiting, token quotas, billing         | 33    |
 | `@ghita/security`     | Input sanitization, CORS audit, key rotation | 34    |
-| `@ghita/relay-server` | Cloud relay cho mobile pairing               | 12    |
 
 ## Developer tools
 

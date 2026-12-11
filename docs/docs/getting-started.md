@@ -40,7 +40,7 @@ App sẽ mở ở `http://localhost:1420` (frontend Vite) + native Tauri window.
 4. Click "Test connection"
 
 ```json
-// ~/.ghita/config.json
+// ~/.ghita-coding-agent.json
 {
   "providers": {
     "openai": {

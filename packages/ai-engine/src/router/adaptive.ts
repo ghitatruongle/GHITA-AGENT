@@ -1,6 +1,7 @@
 // Complexity-based model selection for optimal cost/quality tradeoff
 
 import type { AIProviderType } from '@ghita/shared';
+import { loadNative } from '@ghita/native-bridge';
 import type { ChatMessage, ChatOptions } from '../types.js';
 import { getModelPricing, type ModelPricing } from '../cost/tracker.js';
 
@@ -158,10 +159,70 @@ const STRUCTURED_OUTPUT_KEYWORDS = [
   'format as',
 ];
 
+// Native fast path (routing addon)
+//
+// crates/routing/src/adaptive.rs is a parity-audited port of the stateless JS
+// core below (extractFactors → computeScore → scoreToTier → tierToModelClass).
+// When the addon is built and registered we use it as the fast path; the JS
+// pipeline stays as the always-working fallback. STATEFUL parts (classStats
+// success tracking, modelMap/providerMap runtime overrides, debug logging,
+// recommendModel/recommendProvider/adaptOptions/estimateCost/setModelMap)
+// remain in TypeScript — they are never sent to Rust.
+
+/** napi bindings exposed by the `routing` addon (camelCase function names). */
+type RoutingNativeLike = {
+  routingAnalyzeComplexity?: (messagesJson: string, configJson: string) => string;
+};
+
+// Audit T7 #2: positive-only cache (matches recommend.ts). Caching `null`
+// permanently meant ONE transient loadNative failure (e.g. AV/file lock on
+// Windows) killed the native path for the whole process lifetime. Re-probe
+// until the addon is actually found; only cache the successful impl.
+let routingNative: RoutingNativeLike | null = null;
+
+function getRoutingNative(): RoutingNativeLike | null {
+  if (routingNative) return routingNative;
+  try {
+    const bridge = loadNative<RoutingNativeLike>(
+      'routing',
+      undefined as unknown as RoutingNativeLike,
+    );
+    if (bridge?.native && typeof bridge.impl?.routingAnalyzeComplexity === 'function') {
+      routingNative = bridge.impl;
+    }
+  } catch {
+    // addon absent/broken — JS fallback stays the source of truth; re-probe next call
+  }
+  return routingNative;
+}
+
+const NATIVE_TIERS: readonly string[] = ['trivial', 'simple', 'moderate', 'complex', 'expert'];
+const NATIVE_MODEL_CLASSES: readonly string[] = [
+  'fast',
+  'standard',
+  'capable',
+  'premium',
+  'frontier',
+];
+
+/** Raw serde JSON shape from the Rust addon (snake_case field names). */
+interface RawComplexityAnalysis {
+  tier?: unknown;
+  score?: unknown;
+  factors?: unknown;
+  suggested_model_class?: unknown;
+}
+
 // AdaptiveRouter
 
 export class AdaptiveRouter {
   private thresholds: Record<ComplexityTier, number>;
+  /**
+   * Resolved thresholds snapshot for the Rust addon: non-null only when the
+   * caller supplied threshold overrides (sent as the full 5-field record,
+   * since Rust `Thresholds` requires all boundaries). null = use Rust defaults.
+   */
+  private thresholdsOverride: Record<ComplexityTier, number> | null;
   private modelMap: Record<ModelClass, string>;
   private providerMap: Record<ModelClass, AIProviderType>;
   private forcePremiumAbove: number;
@@ -172,6 +233,7 @@ export class AdaptiveRouter {
 
   constructor(config: AdaptiveRouterConfig = {}) {
     this.thresholds = { ...DEFAULT_THRESHOLDS, ...config.thresholds };
+    this.thresholdsOverride = config.thresholds ? { ...this.thresholds } : null;
     this.modelMap = { ...DEFAULT_MODEL_MAP, ...config.modelMap };
     this.providerMap = { ...DEFAULT_PROVIDER_MAP, ...config.providerMap };
     this.forcePremiumAbove = config.forcePremiumAbove ?? 0.9;
@@ -182,23 +244,138 @@ export class AdaptiveRouter {
   
   /**
    * Analyze the complexity of a conversation and return a full analysis.
+   *
+   * Native-first: when the Rust `routing` addon is available, its
+   * parity-audited analyze() is used (crates/routing/src/adaptive.rs). Any
+   * miss — addon absent, call throws, or unexpected response shape — falls
+   * back to the original JS pipeline (analyzeWithJs), which is kept intact as
+   * the always-working source of truth.
    */
   analyze(messages: ChatMessage[], _options?: ChatOptions): ComplexityAnalysis {
+    const analysis = this.tryNativeAnalyze(messages) ?? this.analyzeWithJs(messages);
+
+    if (this.debug) {
+      console.info(
+        `[AdaptiveRouter] score=${analysis.score.toFixed(3)} tier=${analysis.tier} class=${analysis.suggestedModelClass}`,
+        analysis.factors,
+      );
+    }
+
+    return analysis;
+  }
+
+  /**
+   * JS complexity pipeline — the original logic, unchanged. Used as fallback
+   * whenever the native path is unavailable or rejects the input.
+   */
+  private analyzeWithJs(messages: ChatMessage[]): ComplexityAnalysis {
     const factors = this.extractFactors(messages);
     const score = this.computeScore(factors);
     const tier = this.scoreToTier(score);
     const suggestedModelClass = this.tierToModelClass(tier, score);
 
     const analysis: ComplexityAnalysis = { tier, score, factors, suggestedModelClass };
-
-    if (this.debug) {
-      console.info(
-        `[AdaptiveRouter] score=${score.toFixed(3)} tier=${tier} class=${suggestedModelClass}`,
-        factors,
-      );
-    }
-
     return analysis;
+  }
+
+  /**
+   * Native-first path: call `routingAnalyzeComplexity` on the `routing` addon
+   * and map its snake_case JSON into the TS `ComplexityAnalysis` shape.
+   * Returns null on ANY failure (addon missing, exception, invalid JSON,
+   * unexpected/invalid field types) so the caller falls back to JS.
+   */
+  private tryNativeAnalyze(messages: ChatMessage[]): ComplexityAnalysis | null {
+    const routing = getRoutingNative();
+    if (!routing?.routingAnalyzeComplexity) return null;
+    // Audit T7 #3: JSON.stringify maps Infinity/NaN forcePremiumAbove to null,
+    // but Rust AdaptiveConfig.force_premium_above is a required f64 (not Option)
+    // → deserialize throws → silent JS fallback (native lost for an otherwise
+    // valid config). Non-finite can't cross the boundary; fall back to JS (which
+    // handles Infinity/NaN natively) instead of sending invalid JSON.
+    if (!Number.isFinite(this.forcePremiumAbove)) return null;
+
+    try {
+      const messagesJson = JSON.stringify(
+        messages.map((m) => ({ role: m.role, content: m.content })),
+      );
+      const configJson = JSON.stringify({
+        force_premium_above: this.forcePremiumAbove,
+        thresholds: this.thresholdsOverride ? { ...this.thresholdsOverride } : null,
+      });
+
+      const raw = JSON.parse(
+        routing.routingAnalyzeComplexity(messagesJson, configJson),
+      ) as RawComplexityAnalysis;
+
+      const { tier, score, suggested_model_class: modelClass, factors } = raw;
+      if (
+        typeof tier !== 'string' ||
+        !NATIVE_TIERS.includes(tier) ||
+        typeof score !== 'number' ||
+        !Number.isFinite(score) ||
+        typeof modelClass !== 'string' ||
+        !NATIVE_MODEL_CLASSES.includes(modelClass) ||
+        typeof factors !== 'object' ||
+        factors === null
+      ) {
+        return null;
+      }
+
+      const f = factors as Record<string, unknown>;
+      const num = (v: unknown): number | null =>
+        typeof v === 'number' && Number.isFinite(v) ? v : null;
+      const bool = (v: unknown): boolean | null => (typeof v === 'boolean' ? v : null);
+
+      const promptLength = num(f.prompt_length);
+      const messageCount = num(f.message_count);
+      const hasCodeBlocks = bool(f.has_code_blocks);
+      const hasSystemPrompt = bool(f.has_system_prompt);
+      const reasoningKeywords = num(f.reasoning_keywords);
+      const languageDiversity = num(f.language_diversity);
+      const avgMessageLength = num(f.avg_message_length);
+      const hasStructuredOutput = bool(f.has_structured_output);
+      const multiTurnDepth = num(f.multi_turn_depth);
+      const requiresCreativity = bool(f.requires_creativity);
+      const requiresCodeGeneration = bool(f.requires_code_generation);
+
+      if (
+        promptLength === null ||
+        messageCount === null ||
+        hasCodeBlocks === null ||
+        hasSystemPrompt === null ||
+        reasoningKeywords === null ||
+        languageDiversity === null ||
+        avgMessageLength === null ||
+        hasStructuredOutput === null ||
+        multiTurnDepth === null ||
+        requiresCreativity === null ||
+        requiresCodeGeneration === null
+      ) {
+        return null;
+      }
+
+      return {
+        tier: tier as ComplexityTier,
+        score,
+        factors: {
+          promptLength,
+          messageCount,
+          hasCodeBlocks,
+          hasSystemPrompt,
+          reasoningKeywords,
+          languageDiversity,
+          avgMessageLength,
+          hasStructuredOutput,
+          multiTurnDepth,
+          requiresCreativity,
+          requiresCodeGeneration,
+        },
+        suggestedModelClass: modelClass as ModelClass,
+      };
+    } catch {
+      // addon threw (bad input, encode error, native crash) — fall back to JS
+      return null;
+    }
   }
 
   /**

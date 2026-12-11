@@ -10,16 +10,15 @@ sidebar_position: 3
 GHITA đọc config từ nhiều nguồn (priority cao → thấp):
 
 1. Environment variables (`GHITA_*`)
-2. `~/.ghita/config.json`
-3. Project-local `.ghitarc.json`
-4. Defaults
+2. `~/.ghita-coding-agent.json` — đường dẫn đầy đủ: `$GHITA_DATA_DIR/.ghita-coding-agent.json` (Tauri backend đặt `GHITA_DATA_DIR`; fallback = thư mục home)
+3. Defaults
 
 ## File structure
 
 ```json
-// ~/.ghita/config.json
+// ~/.ghita-coding-agent.json
 {
-  "version": "0.0.3",
+  "version": "0.0.2-beta",
   "providers": {
     "openai": {
       "apiKey": "${OPENAI_API_KEY}",
@@ -59,9 +58,12 @@ GHITA đọc config từ nhiều nguồn (priority cao → thấp):
 
 | Var                 | Mô tả                                              |
 | ------------------- | -------------------------------------------------- |
-| `GHITA_CONFIG_PATH` | Đường dẫn config (default: `~/.ghita/config.json`) |
-| `GHITA_LOG_LEVEL`   | `debug` \| `info` \| `warn` \| `error`             |
-| `GHITA_TELEMETRY`   | `on` \| `off`                                      |
+| `GHITA_DATA_DIR`      | Thư mục chứa config (fallback: home dir)           |
+| `GHITA_PORT`          | Cổng chạy sidecar/server                           |
+| `GHITA_LAN_ENABLED`   | Bật chế độ LAN                                     |
+| `GHITA_HEADLESS`      | Chạy nền, không UI (tương đương cờ `--headless`)   |
+| `GHITA_SESSION_TOKEN` | Token xác thực phiên IPC                           |
+| `GHITA_LIBERATE_PORTS`| Tự giải phóng cổng bị chiếm                        |
 | `OPENAI_API_KEY`    | OpenAI key                                         |
 | `ANTHROPIC_API_KEY` | Anthropic key                                      |
 | `GOOGLE_API_KEY`    | Google AI key                                      |

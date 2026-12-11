@@ -43,7 +43,7 @@ Types: `feat`, `fix`, `docs`, `style`, `refactor`, `test`, `chore`.
 - ESLint + Prettier
 - 100% type coverage trong public API
 - JSDoc cho mọi export
-- Test với Deno test runner
+- Test với Vitest (chạy qua Turbo: `pnpm test`)
 
 ## Test
 
@@ -53,14 +53,3 @@ pnpm typecheck
 pnpm lint
 ```
 
-## Phase spec format
-
-Mỗi phase lớn có 1 file `Plan/fix-phase{N}.md` mô tả:
-
-1. Tổng quan kiến trúc
-2. Deliverables (file-level)
-3. Code blocks paste-ready
-4. Test nhanh
-5. Tổng kết bảng
-
-Xem `Plan/fix-phase6.md` làm template.

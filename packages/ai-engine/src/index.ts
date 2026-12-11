@@ -236,9 +236,6 @@ export {
 export { ProviderRegistry } from './registry.js';
 export { Orchestrator } from './orchestrator.js';
 
-/** gRPC server for high-performance binary communication with VS Code extension. */
-export { GrpcServer } from './grpc/server.js';
-
 /**
  * Application config loader supporting JSON/YAML and environment interpolation.
  */

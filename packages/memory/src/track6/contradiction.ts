@@ -1,6 +1,8 @@
 // Detects conflicting memories (via polarity + semantic similarity with an
 // injectable embedder) and resolves them by superseding the older entry.
 
+import { getNativeCosine } from '../semantic/rustAddon.js';
+
 export interface MemoryText {
   id: string;
   text: string;
@@ -37,6 +39,21 @@ const DEFAULT_POLARITY_PAIRS: Array<[RegExp, RegExp]> = [
 
 /** Lightweight cosine similarity for embedding fallback. */
 export function cosine(a: number[], b: number[]): number {
+  // Native SIMD single cosine when the memory addon is present, unless the
+  // length-mismatch rule below must apply: the native kernel truncates to
+  // min length (cosine_f32), this exported helper returns 0 on mismatch —
+  // the mismatch case therefore stays on the JS path, bit-identical.
+  if (a.length === b.length && a.length > 0) {
+    const native = getNativeCosine();
+    if (native) {
+      try {
+        const s = native(a, b);
+        if (Number.isFinite(s)) return s;
+      } catch {
+        // fall through to the JS loop
+      }
+    }
+  }
   if (a.length !== b.length || a.length === 0) return 0;
   let dot = 0;
   let na = 0;

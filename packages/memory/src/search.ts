@@ -85,7 +85,7 @@ const TOKEN_PATTERN = /[\p{L}\p{N}_-]+/gu;
 
 // Optional Rust NAPI cosine similarity (lazy-loaded once)
 
-import { cosineSimilarityJS, getNativeCosine } from './semantic/rustAddon.js';
+import { batchCosineScores, cosineSimilarityJS, getNativeCosine } from './semantic/rustAddon.js';
 
 // Optional durable vec0 index (v0.0.2-preview T4) — null khi addon vắng.
 import { getVecStore, getVecDim, type VecStoreApi } from './hybrid-native.js';
@@ -230,12 +230,21 @@ export class CrossSessionSearch {
         }
       }
       if (vecScores.size === 0) {
+        // One native batch over all session vectors (JS loop fallback
+        // inside batchCosineScores); same Map order and >= minScore gate.
+        const ids: string[] = [];
+        const vectors: number[][] = [];
         for (const [id, session] of this.sessions) {
           if (session.vector) {
-            const vs = this.cosine(options.queryVector, session.vector);
-            if (vs >= minScore) candidateSessionIds.add(id);
-            vecScores.set(id, vs);
+            ids.push(id);
+            vectors.push(session.vector);
           }
+        }
+        const scores = batchCosineScores(options.queryVector, vectors);
+        for (let i = 0; i < ids.length; i++) {
+          const vs = scores[i] ?? 0;
+          if (vs >= minScore) candidateSessionIds.add(ids[i]!);
+          vecScores.set(ids[i]!, vs);
         }
       }
     }
@@ -310,15 +319,53 @@ export class CrossSessionSearch {
     const vecWeight = options.semanticWeight ?? this.config.semanticWeight;
     const results: EnhancedSearchResult[] = [];
 
+    // Durable vec0 index (native) preferred — JS cosine per-session fallback.
+    // (searchEnhanced trước đây thuần JS cosine dù vecIndex đã có; nay nối
+    // giống searchAcrossSessions. Query lệch dim sẽ lỗi vec0 và bị nuốt —
+    // fallback cosine bên dưới vẫn chạy như cũ.)
+    const vecScores = new Map<string, number>();
+    if (options.queryVector && this.vecIndex) {
+      try {
+        for (const hit of this.vecIndex.vecSearch(new Float32Array(options.queryVector), limit)) {
+          vecScores.set(hit.id, hit.score);
+        }
+      } catch {
+        // native index best-effort — fallback cosine dưới đây vẫn chạy.
+      }
+    }
+
+    // Batch fallback scores for sessions the vec0 index did not cover.
+    // Collected over ALL sessions with a vector (unfiltered), exactly like
+    // the old per-session `this.cosine` calls in the loop below, so the
+    // type/date filters still apply at the same place. vec0 hits keep
+    // precedence via the `??` in the loop (hits are never overwritten —
+    // note the old code also preferred a vec0 hit even when it scored 0).
+    const fallbackScores = new Map<string, number>();
+    if (options.queryVector) {
+      const ids: string[] = [];
+      const vectors: number[][] = [];
+      for (const [id, session] of this.sessions) {
+        if (!vecScores.has(id) && session.vector) {
+          ids.push(id);
+          vectors.push(session.vector);
+        }
+      }
+      if (vectors.length > 0) {
+        const scores = batchCosineScores(options.queryVector, vectors);
+        for (let i = 0; i < ids.length; i++) fallbackScores.set(ids[i]!, scores[i] ?? 0);
+      }
+    }
+
     for (const [sessionId, session] of this.sessions) {
       if (options.sessionType && session.metadata?.type !== options.sessionType) continue;
       if (options.afterDate && session.endTime < options.afterDate) continue;
       if (options.beforeDate && session.startTime > options.beforeDate) continue;
 
       const sessionVecScore =
-        options.queryVector && session.vector
-          ? this.cosine(options.queryVector, session.vector)
-          : 0;
+        vecScores.get(sessionId) ??
+        (options.queryVector && session.vector
+          ? (fallbackScores.get(sessionId) ?? this.cosine(options.queryVector, session.vector))
+          : 0);
 
       const matches: EnhancedSearchResult['matches'] = [];
       let maxCombined = 0;
@@ -397,6 +444,17 @@ export class CrossSessionSearch {
   }
 
   clear(): void {
+    // Durable vec0 index: clear the native entries too so cleared sessions
+    // cannot resurface as phantom vec hits on the next query.
+    if (this.vecIndex) {
+      try {
+        for (const sessionId of this.sessions.keys()) {
+          this.vecIndex.vecDelete(sessionId);
+        }
+      } catch {
+        // native index best-effort.
+      }
+    }
     this.sessions.clear();
     this.index.clear();
     this.sessionTokens.clear();

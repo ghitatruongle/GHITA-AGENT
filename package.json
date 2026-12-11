@@ -1,6 +1,6 @@
 {
   "name": "ghita-coding-agent",
-  "version": "0.0.2-alpha",
+  "version": "0.0.2-beta",
   "private": true,
   "type": "module",
   "description": "Ghita Agent - Desktop AI Agent với multi-provider, skills, computer use",
@@ -25,6 +25,9 @@
     "format": "prettier --write \"**/*.{ts,tsx,js,jsx,json,css,md}\"",
     "format:check": "prettier --check \"**/*.{ts,tsx,js,jsx,json,css,md}\"",
     "typecheck": "turbo typecheck && pnpm quality:tests",
+    "i18n:check": "pnpm --filter @ghita/i18n check:keys && node scripts/check-i18n.mjs",
+    "i18n:types": "pnpm --filter @ghita/i18n gen:types",
+    "i18n:types:check": "pnpm --filter @ghita/i18n check:types",
     "test": "turbo test --concurrency=2 && pnpm test:root",
     "test:root": "vitest run --project root-tests",
     "test:coverage": "turbo test --concurrency=2 -- --coverage",

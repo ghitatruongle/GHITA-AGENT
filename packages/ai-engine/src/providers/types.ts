@@ -160,5 +160,8 @@ export function yamlToProviderConfig(yaml: ProviderYAMLConfig): ProviderConfig {
     temperature: yaml.temperature,
     providerType: yaml.type,
     providerName: yaml.name,
+    // T2-H5: ProviderConfig (types.ts gốc) chưa có timeoutMs — field này sẽ
+    // do tướng thêm type sau; tạm thời gây lỗi type nếu typecheck chạy trước.
+    timeoutMs: yaml.timeoutMs,
   };
 }

@@ -69,7 +69,7 @@ export class MistralProvider extends BaseProvider {
           samplingExtras: true,
         }),
       ),
-      signal: options?.signal,
+      signal: this.getFetchSignal(options),
     });
 
     if (!response.ok) {
@@ -121,7 +121,7 @@ export class MistralProvider extends BaseProvider {
           stream: true,
         }),
       ),
-      signal: options?.signal,
+      signal: this.getFetchSignal(options),
     });
 
     if (!response.ok) {
@@ -211,6 +211,7 @@ export class MistralProvider extends BaseProvider {
         input: [text],
         encoding_format: 'float',
       }),
+      signal: this.getFetchSignal(options as { signal?: AbortSignal } | undefined),
     });
 
     if (!response.ok) {
@@ -246,6 +247,7 @@ export class MistralProvider extends BaseProvider {
         input: texts,
         encoding_format: 'float',
       }),
+      signal: this.getFetchSignal(options as { signal?: AbortSignal } | undefined),
     });
 
     if (!response.ok) {

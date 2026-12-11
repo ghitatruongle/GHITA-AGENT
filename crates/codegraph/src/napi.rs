@@ -8,6 +8,10 @@ use napi_derive::napi;
 use rayon::prelude::*;
 
 use crate::ast::{parse_file as core_parse_file, FileParse, SymbolInfo};
+use crate::hierarchy::{
+    definition_parents_flat as core_definition_parents_flat,
+    reference_parents_flat as core_reference_parents_flat,
+};
 use crate::{
     blast_radius as core_blast_radius, callees as core_callees, callers as core_callers,
     find_cycles as core_find_cycles, pagerank as core_pagerank, CsrGraph,
@@ -231,4 +235,38 @@ fn parse_one(spec: &FileSpec) -> FileParseResult {
 #[napi]
 pub fn parse_files(files: Vec<FileSpec>) -> Vec<FileParseResult> {
     files.par_iter().map(parse_one).collect()
+}
+
+// ---------------------------------------------------------------------------
+// Line-range hierarchy parents (astLock.ts buildHierarchy scan)
+// ---------------------------------------------------------------------------
+
+/// Smallest-containing-parent index per definition (the nested scan at
+/// astLock.ts:37-60 in `buildHierarchy`). `starts`/`ends` are the
+/// definitions' line spans in scan (descending-size) order; the result
+/// aligns index-for-index, `-1` = root. Flat `Int32Array` in/out — the
+/// caller links children/scopes in TS from these indices.
+#[napi]
+pub fn definition_parents_flat(starts: Int32Array, ends: Int32Array) -> Int32Array {
+    core_definition_parents_flat(&starts.to_vec(), &ends.to_vec()).into()
+}
+
+/// Smallest-containing-definition index per reference (the scan at
+/// astLock.ts:81-94). `starts`/`ends` are the references' spans,
+/// `def_starts`/`def_ends` the definitions' spans in scan order;
+/// `-1` = no containing definition (JS falls back to the bare name).
+#[napi]
+pub fn reference_parents_flat(
+    starts: Int32Array,
+    ends: Int32Array,
+    def_starts: Int32Array,
+    def_ends: Int32Array,
+) -> Int32Array {
+    core_reference_parents_flat(
+        &starts.to_vec(),
+        &ends.to_vec(),
+        &def_starts.to_vec(),
+        &def_ends.to_vec(),
+    )
+    .into()
 }

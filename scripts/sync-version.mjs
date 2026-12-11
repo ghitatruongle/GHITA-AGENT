@@ -125,9 +125,15 @@ const tauriConfigPath = join(root, 'apps', 'desktop', 'src-tauri', 'tauri.conf.j
 if (existsSync(tauriConfigPath)) {
   const tauriConfig = readJson(tauriConfigPath);
   let dirty = false;
-  if (tauriConfig.version !== TARGET) {
-    drifts.push(`apps/desktop/src-tauri/tauri.conf.json: ${tauriConfig.version} != ${TARGET}`);
-    tauriConfig.version = TARGET;
+  // Tauri bundle version là số thuần (major.minor.patch): hậu tố chu kỳ như
+  // -beta chỉ nằm ở nhãn hiển thị (APP_VERSION), không vào đây — MSI/WiX và
+  // updater đều suy ra từ phần số. check-version-sync.mjs kiểm cùng quy tắc.
+  const tauriVersion = `${major}.${minor}.${patch}`;
+  if (tauriConfig.version !== tauriVersion) {
+    drifts.push(
+      `apps/desktop/src-tauri/tauri.conf.json: ${tauriConfig.version} != ${tauriVersion} (numeric)`,
+    );
+    tauriConfig.version = tauriVersion;
     dirty = true;
   }
   const wix = tauriConfig.bundle?.windows?.wix;
@@ -262,16 +268,23 @@ checkDisplayLabel(
   'splash html version',
 );
 
+// i18n: kể từ khi gộp về packages/i18n (JSON), app.version trong 6 locale
+// LUÔN là placeholder {{APP_VERSION}} — context.tsx tiêm APP_VERSION_LABEL
+// lúc load. Không còn chuỗi version cứng nào để đồng bộ tại đây; chỉ kiểm
+// tra placeholder còn nguyên để drift do sửa tay bị chặn ngay ở sync.
 for (const lang of ['en', 'vi', 'zh', 'ja', 'ko', 'ru']) {
-  const i18nPath = `apps/desktop/src/i18n/${lang}.ts`;
+  const i18nPath = `packages/i18n/src/locales/${lang}.json`;
   const full = join(root, i18nPath);
   if (!existsSync(full)) {
     drifts.push(`${i18nPath}: missing file`);
     continue;
   }
-  const source = readFileSync(full, 'utf8');
-  if (/version:\s*APP_VERSION_LABEL/.test(source)) continue; // dạng import H1.1 — hợp lệ
-  checkDisplayLabel(i18nPath, /version:\s*'v([^']+)'/, `${lang} i18n version`);
+  const dict = readJson(full);
+  if (dict?.app?.version !== '{{APP_VERSION}}') {
+    drifts.push(
+      `${i18nPath}: app.version must stay "{{APP_VERSION}}" (got ${JSON.stringify(dict?.app?.version)})`,
+    );
+  }
 }
 
 const versionConstantFiles = [];

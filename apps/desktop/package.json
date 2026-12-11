@@ -1,6 +1,6 @@
 {
   "name": "@ghita/desktop",
-  "version": "0.0.2-alpha",
+  "version": "0.0.2-beta",
   "private": true,
   "description": "Ghita Agent — Desktop App (Tauri + React)",
   "type": "module",
@@ -21,6 +21,7 @@
     "@ghita/code-graph": "workspace:*",
     "@ghita/communication": "workspace:*",
     "@ghita/computer-use": "workspace:*",
+    "@ghita/i18n": "workspace:*",
     "@ghita/memory": "workspace:*",
     "@ghita/security": "workspace:*",
     "@ghita/shared": "workspace:*",

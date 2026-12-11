@@ -224,9 +224,13 @@ export class SecurityScanner {
         // minified/generated line — skip
       } else {
         for (const rule of applicable) {
-          if (!rule.pattern.test(line)) continue;
+          const m = rule.pattern.exec(line);
+          if (!m) continue;
           if (rule.negativePattern?.test(line)) continue;
-          this.pushFinding(findings, rule, relPath, line, lineNo);
+          // Exact span of the match inside the line, for span redaction.
+          const span =
+            typeof m.index === 'number' ? { start: m.index, end: m.index + m[0].length } : undefined;
+          this.pushFinding(findings, rule, relPath, line, lineNo, span);
         }
       }
       if (nl === -1) break;
@@ -253,16 +257,24 @@ export class SecurityScanner {
           negative: r.negativePattern?.source,
         }));
         try {
-          const result = bridge.impl.scanFast(content, rules);
+          const result = bridge.impl.scanFast(content, rules, true);
           for (let i = 0; i < result.lines.length; i++) {
             const rule = applicable[result.ruleIndices[i] ?? 0];
             if (!rule) continue;
+            const start = result.matchStarts?.[i];
+            const end = result.matchEnds?.[i];
+            const span =
+              typeof start === 'number' && typeof end === 'number' && end > start
+                ? { start, end }
+                : undefined;
             this.pushFinding(
               findings,
               rule,
               relPath,
               result.evidence[i] ?? '',
               result.lines[i] ?? 0,
+              span,
+              content,
             );
           }
           return findings;
@@ -285,7 +297,10 @@ export class SecurityScanner {
         (r) => r.pattern.test(matchedText) && !r.negativePattern?.test(matchedText),
       );
       if (!rule) continue;
-      this.pushFinding(findings, rule, relPath, matchedText, lineNo);
+      this.pushFinding(findings, rule, relPath, matchedText, lineNo, {
+        start: match.index,
+        end: match.index + matchedText.length,
+      });
       if (match.index === combined.lastIndex) combined.lastIndex++;
     }
     return findings;
@@ -297,8 +312,34 @@ export class SecurityScanner {
     relPath: string,
     matchedText: string,
     lineNo: number,
+    span?: { start: number; end: number },
+    content?: string,
   ): void {
-    const evidence = matchedText.trim().slice(0, MAX_EVIDENCE_LENGTH);
+    let raw = matchedText.trim().slice(0, MAX_EVIDENCE_LENGTH);
+    // Exact-span redaction first: when the caller knows the match span,
+    // replace precisely those bytes so no live credential survives in the
+    // evidence even if the token heuristics below would miss it.
+    let evidence = raw;
+    if (span && content !== undefined) {
+      // Rebuild evidence from the full content around the span so the
+      // redacted span sits inside its line context.
+      const lineStart = content.lastIndexOf('\n', span.start - 1) + 1;
+      const nl = content.indexOf('\n', span.end);
+      const lineEnd = nl === -1 ? content.length : nl;
+      const lineText = content.slice(lineStart, lineEnd);
+      const local = { start: span.start - lineStart, end: span.end - lineStart };
+      evidence = redactSpanned(lineText, [local]).trim().slice(0, MAX_EVIDENCE_LENGTH);
+      raw = evidence;
+    } else if (span && rule.category === 'secrets') {
+      evidence = redactSpanned(raw, [
+        { start: 0, end: Math.min(span.end - span.start, raw.length) },
+      ]);
+    }
+    // Never echo a live credential into findings/SARIF/reports: mask secret
+    // matches at the source so every downstream consumer is safe by default.
+    if (rule.category === 'secrets') {
+      evidence = redactSecretEvidence(evidence);
+    }
     findings.push({
       findingId: randomUUID(),
       ruleId: rule.id,
@@ -488,3 +529,20 @@ export function redactSpanned(
   }
   return out;
 }
+
+/**
+ * Mask the credential-looking tokens inside a secret-match evidence string.
+ * Keeps the surrounding code context (so the finding is still actionable)
+ * but reduces any long opaque token to `first4…last4` — the same contract as
+ * `maskKey`. Applied at scan time so findings, SARIF, markdown reports and any
+ * other consumer never receive a working credential.
+ */
+export function redactSecretEvidence(evidence: string): string {
+  return evidence.replace(SECRET_TOKEN_PATTERN, (token) => {
+    if (token.length <= 8) return '[REDACTED]';
+    return `${token.slice(0, 4)}…${token.slice(-4)}`;
+  });
+}
+
+/** Long opaque tokens that can be credentials (keys, JWTs, connection strings). */
+const SECRET_TOKEN_PATTERN = /[A-Za-z0-9_\-+/=.]{16,}/g;

@@ -13,6 +13,7 @@ export {
   checkHashcash,
   hashcashLeadingZeroNibbles,
   mintHashcash,
+  mintHashcashAsync,
 } from './hashcash.js';
 export type {
   CheckHashcashOptions,
@@ -46,6 +47,10 @@ export {
   PolicyEngine,
   PolicyViolationError,
   DEFAULT_POLICY_RULES,
+  COMMAND_RISK_RULES,
+  evaluateCommandRisk,
+  checkCommandRisk,
+  checkCommandsRisk,
   checkOwaspAgentic,
   checkCommand,
   splitCompound,
@@ -68,6 +73,9 @@ export type {
   ExecPolicyEffect,
   ExecPolicyRule,
   ExecPolicyVerdict,
+  PolicyRiskLevel,
+  CommandRiskLevel,
+  CommandRiskResult,
 } from './governance/index.js';
 
 export {
@@ -92,4 +100,4 @@ export type {
   RotationEvent,
 } from './types.js';
 
-export const SECURITY_VERSION = '0.0.2-alpha';
+export const SECURITY_VERSION = '0.0.2-beta';

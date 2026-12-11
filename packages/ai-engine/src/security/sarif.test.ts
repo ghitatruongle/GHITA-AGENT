@@ -1,6 +1,46 @@
 import { describe, expect, it } from 'vitest';
-import { buildSarifLog, computeClassHash, safeFence, renderFindingMarkdown } from './sarif.js';
+import {
+  buildSarifLog,
+  computeClassHash,
+  safeFence,
+  renderFindingMarkdown,
+  redactCredentialTokens,
+} from './sarif.js';
 import type { FindingForSarif } from './sarif.js';
+
+describe('redactCredentialTokens', () => {
+  it('masks a GitHub token but keeps surrounding context', () => {
+    const out = redactCredentialTokens("const t = 'ghp_0123456789abcdef0123456789abcdef0123';");
+    expect(out).not.toContain('0123456789abcdef');
+    expect(out).toContain('ghp_');
+    expect(out).toContain('…');
+  });
+
+  it('masks an AWS access key id', () => {
+    const out = redactCredentialTokens('AWS_KEY=AKIAIOSFODNN7EXAMPLE');
+    expect(out).not.toContain('AKIAIOSFODNN7EXAMPLE');
+  });
+
+  it('leaves short identifiers untouched', () => {
+    expect(redactCredentialTokens('const id = "abcd";')).toBe('const id = "abcd";');
+  });
+
+  it('never emits a live key inside a built SARIF log', () => {
+    const secret = 'sk-proj-abcdefghijklmnopqrstuvwxyz123456';
+    const log = buildSarifLog([
+      {
+        ruleId: 'GHITA-SEC-001',
+        filePath: 'src/config.ts',
+        line: 3,
+        evidence: `const key = '${secret}'`,
+        severity: 'critical',
+      },
+    ]);
+    const serialized = JSON.stringify(log);
+    expect(serialized).not.toContain(secret);
+    expect(serialized).toContain('…');
+  });
+});
 
 describe('computeClassHash', () => {
   it('produces deterministic hash for same inputs', () => {

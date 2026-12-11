@@ -7,7 +7,7 @@ import { createServer } from 'node:http';
 import { request as httpsRequest } from 'node:https';
 import { Server } from 'socket.io';
 import { io as ioClient } from 'socket.io-client';
-import { createCipheriv, createHash, randomBytes } from 'node:crypto';
+import { createCipheriv, pbkdf2Sync, randomBytes } from 'node:crypto';
 import { networkInterfaces, hostname, homedir } from 'node:os';
 import fs from 'node:fs';
 import fsp from 'node:fs/promises';
@@ -126,6 +126,10 @@ const HOST = LAN_ENABLED ? '0.0.0.0' : '127.0.0.1';
 // pairing codes + LAN IP + hostname are published to a third-party KV endpoint.
 const CLOUD_DISCOVERY_ENABLED = false; // Disabled — was: process.env.GHITA_CLOUD_DISCOVERY === '1'
 const AUTO_LIBERATE_PORTS = process.env.GHITA_LIBERATE_PORTS === '1';
+// GĐ3-C (native orchestration sidecar wiring): opt-in only. When unset or
+// not exactly 'native', the mjs ReAct loop below runs exactly as before and
+// the orch journal stays silent (no records, no extra emits, no cost).
+const ORCH_NATIVE_ENABLED = process.env.GHITA_ORCH === 'native';
 // Cloud relay code removed — was disabled (CLOUD_RELAY_ENABLED=false, initCloudSocket commented out)
 
 function broadcast(event, data) {
@@ -300,8 +304,7 @@ globalThis.approveCommandHandler = async (command) => {
 };
 
 // Global file write approval hook integration
-globalThis.approveFileWriteHandler = async (operation, filePath) => {
-  return new Promise((resolve) => {
+globalThis.approveFileWriteHandler = async (operation, filePath) => {  return new Promise((resolve) => {
     const approvalId = `fapprove_${Date.now()}_${Math.random().toString(36).slice(2, 9)}`;
     pendingApprovals.set(approvalId, resolve);
 
@@ -321,6 +324,31 @@ globalThis.approveFileWriteHandler = async (operation, filePath) => {
     });
   });
 };
+
+// Remote input approval: a paired phone may ASK to move the mouse or type,
+// but every such action must be confirmed by a human at the desktop, because
+// remote input is indistinguishable from the user's own hands once executed.
+// SECURITY.md §3.3 requires this; the pairing token alone is not consent.
+const approveRemoteInputHandler = async (action, detail) => {
+  return new Promise((resolve) => {
+    const approvalId = `rinput_${Date.now()}_${Math.random().toString(36).slice(2, 9)}`;
+    pendingApprovals.set(approvalId, resolve);
+
+    setTimeout(() => {
+      if (pendingApprovals.has(approvalId)) {
+        pendingApprovals.delete(approvalId);
+        resolve(false);
+      }
+    }, APPROVAL_TIMEOUT_MS);
+
+    emitToDesktop('require_remote_input_approval', {
+      id: approvalId,
+      action,
+      detail,
+    });
+  });
+};
+globalThis.approveRemoteInputHandler = approveRemoteInputHandler;
 
 // Track S3 integration: `choose` tool bridge — the ai-engine choose tool
 // (human-in-the-loop option picker) pauses the agent run and calls
@@ -351,6 +379,227 @@ globalThis.agentPermissionMode = 'custom';
 // `.ghita/checkpoints/<runId>/` (for undo), then the real write executes.
 // =============================================================================
 const pendingEditProposals = new Map(); // proposalId -> { resolve, runId, timer }
+// =============================================================================
+// GĐ3-C — Native orchestration journal (JS side, ready to wire to
+// crates/orchestration). Pure data: one plain record per agent_run event,
+// field names mirror the Rust enum — SessionStarted / UserMessage /
+// AssistantDelta / ToolCallRequested / ToolResultReceived /
+// ApprovalRequested / ApprovalDecided / SessionFinished / ErrorOccurred.
+// Records accumulate ONLY while ORCH_NATIVE_ENABLED ('native'); with the flag
+// off `orchJournal()` is a no-op and the default mjs path is untouched.
+// The queue is drained (and cleared) by the future native bridge; nothing
+// here emits on the wire or changes any existing payload.
+// =============================================================================
+const orchJournalQueue = [];
+// Hard cap (audit sidecar #4): the queue must not grow without bound when the
+// native addon is unavailable or a run never drains (RAM leak). Drop oldest
+// records past the cap. 5000 events ≈ many runs — generous but finite.
+const MAX_JOURNAL_QUEUE = 5000;
+function orchJournal(event, fields = {}) {
+  if (!ORCH_NATIVE_ENABLED) return;
+  while (orchJournalQueue.length >= MAX_JOURNAL_QUEUE) orchJournalQueue.shift();
+  orchJournalQueue.push({ event, runId: fields.runId ?? null, at: Date.now(), ...fields });
+}
+
+// =============================================================================
+// GĐ4-B2 bridge — JS journal record -> Rust `SessionEvent` wire shape
+// (crates/orchestration/src/lib.rs, serde tag "type", snake_case).
+//
+// `orchJournal()` call sites keep their current record shapes (see
+// `orchJournalQueue` above); conversion happens HERE, at queue-read time, so
+// no socket payload and no handler logic changes. `toRustSessionEvent` is a
+// pure function: same input record -> same output object, no I/O, no native
+// call, no mutation of the input. `drainOrchJournal()` (below) is the drain
+// point wired in GĐ3-C / T4: internally guarded, so while the flag is off it
+// is an absolute no-op and the queue is untouched.
+//
+// Key-order decision for `input_json`: plain `JSON.stringify` over the tool
+// input object as-is (insertion order of the keys the agent produced). The
+// Rust side hashes `input_json` verbatim into the replay digest, so two runs
+// whose tool inputs differ only in key order hash differently — accepted for
+// now because both orchestrators would have to share one canonicalizer
+// (deferred to the drain phase); no key sorting is faked here.
+//
+// Edge decisions (no data is fabricated):
+// - `tool` fallback: `action?.tool` (onStepStart) or `action.tool` on the
+//   AgentAction object, then '' if absent (Rust requires a string).
+// - `step` fallback: onToolCall records carry no step -> 0. The true index
+//   lives in the paired onStepStart record; merging duplicates is the drain
+//   phase's job, not this converter's.
+// - `text`/`output`/`message`: String(...) coercion, '' when absent.
+// - ApprovalRequested `path`: taken from `input.filePath` at the write site
+//   (already present there); falls back to '' if the field is ever missing
+//   (older/partial records) rather than guessing a path.
+// - SessionFinished branch success: the record carries no `status`; the only
+//   success branch writes it (after `agent.run` resolved), so 'completed' is
+//   inferred — safe because the error branch always writes its own `status`
+//   from `finalStatus`. `iterations` absent (error branch) -> 0.
+// =============================================================================
+const ORCH_SESSION_STATUSES = new Set(['completed', 'exhausted', 'interrupted', 'failed']);
+
+function orchJsonString(value) {
+  if (value === undefined) return '{}';
+  if (typeof value === 'string') return value;
+  try {
+    return JSON.stringify(value) ?? '{}';
+  } catch {
+    return '{}';
+  }
+}
+
+function toRustSessionEvent(record) {
+  if (!record || typeof record !== 'object') return null;
+  switch (record.event) {
+    case 'SessionStarted':
+      return {
+        type: 'session_started',
+        run_id: record.runId ?? '',
+        resumed: Boolean(record.resumed),
+      };
+    case 'UserMessage':
+      return { type: 'user_message', text: String(record.task ?? record.text ?? '') };
+    case 'AssistantDelta':
+      return { type: 'assistant_delta', text: String(record.text ?? '') };
+    case 'ToolCallRequested': {
+      const input = record.input !== undefined ? record.input : record.action?.input;
+      return {
+        type: 'tool_call_requested',
+        step: typeof record.step === 'number' ? record.step : 0,
+        tool: String(record.tool ?? record.action?.tool ?? ''),
+        input_json: orchJsonString(input),
+      };
+    }
+    case 'ToolResultReceived': {
+      const out = record.result !== undefined ? record.result : record.observation;
+      return {
+        type: 'tool_result_received',
+        step: typeof record.step === 'number' ? record.step : 0,
+        tool: String(record.tool ?? ''),
+        output: String(out ?? ''),
+      };
+    }
+    case 'ApprovalRequested':
+      return {
+        type: 'approval_requested',
+        tool: String(record.tool ?? ''),
+        path: String(record.path ?? ''),
+      };
+    case 'ApprovalDecided':
+      return {
+        type: 'approval_decided',
+        decision: record.accepted ? 'approved' : 'rejected',
+      };
+    case 'SessionFinished': {
+      const status = ORCH_SESSION_STATUSES.has(record.status) ? record.status : 'completed';
+      return {
+        type: 'session_finished',
+        status,
+        iterations:
+          typeof record.iterations === 'number' && Number.isFinite(record.iterations)
+            ? record.iterations
+            : 0,
+      };
+    }
+    case 'ErrorOccurred':
+      return { type: 'error_occurred', message: String(record.message ?? '') };
+    default:
+      return null;
+  }
+}
+
+// =============================================================================
+// GĐ3-C / T4 — native bridge loader + journal drain.
+// Import là RELATIVE một cách chủ ý — same frozen-deps reason as loadMcp and
+// getMonitoring above: apps/desktop does not declare @ghita/native-bridge, so
+// a bare specifier fails to resolve both in the esbuild bundle and in direct
+// `node server.mjs` runs. `loadNative('orchestration')` (packages/native-bridge
+// addonCandidates) then probes crates/orchestration/target/release, the crate
+// dir, the staged apps/desktop/src-tauri/binaries/orchestration.<triple>.node
+// and packaged resourcesPath candidates.
+// =============================================================================
+let _nativeBridgePromise = null;
+function getNativeBridge() {
+  if (!_nativeBridgePromise) {
+    _nativeBridgePromise = import('../../../../packages/native-bridge/dist/index.js').catch(
+      (err) => {
+        _nativeBridgePromise = null;
+        throw err;
+      },
+    );
+  }
+  return _nativeBridgePromise;
+}
+
+// One-shot notice so a missing addon does not spam the log on every run.
+let _orchNativeUnavailableLogged = false;
+
+/**
+ * Drain point for the native bridge (GĐ3-C / T4).
+ *
+ * Flag OFF (`GHITA_ORCH !== 'native'`): ABSOLUTE no-op — the queue is not
+ * read, not cleared, no native code is loaded, nothing is emitted.
+ *
+ * Flag ON: snapshot `orchJournalQueue` synchronously, map every record
+ * through `toRustSessionEvent()` and feed it into a native
+ * `OrchestrationSession` via `recordJson` (the Rust side parses the serde
+ * `type`-tagged JSON), then the batch stays removed. On success the run's
+ * replay digest is logged (`[orch-native] drained ... digest=<16 hex>`) —
+ * the e2e hook for "replay N lượt cùng digest".
+ *
+ * Best-effort by contract (same discipline as the monitoring hooks): a
+ * missing/mis-shaped addon or any native/bridge error RESTORES the batch to
+ * the queue and returns null — nothing is ever thrown into the chat/agent
+ * flow.
+ *
+ * @param {string} [runId] the agent run these records belong to.
+ * @returns {Promise<{runId: string, recorded: number, digest: string} | null>}
+ */
+async function drainOrchJournal(runId) {
+  if (!ORCH_NATIVE_ENABLED) return null;
+  // Synchronous snapshot BEFORE the first await: runs are serialized by
+  // activeAgentRun, but the next run may start appending while the bridge
+  // loads — those records must remain in the queue for its own drain.
+  const batch = orchJournalQueue.splice(0, orchJournalQueue.length);
+  if (batch.length === 0) return null;
+  try {
+    const bridge = await getNativeBridge();
+    const probe = bridge.loadNative('orchestration', null);
+    if (!probe || !probe.native || typeof probe.impl?.OrchestrationSession !== 'function') {
+      // Audit sidecar #4: addon unavailable → DROP the batch, do NOT unshift it
+      // back. Unshifting grew the queue without bound across runs (RAM leak) and,
+      // if an addon appeared later, drained many runs' records into ONE session
+      // under the current runId (corrupt provenance/digest). The journal is
+      // best-effort; dropping is correct when native is off/unavailable.
+      if (!_orchNativeUnavailableLogged) {
+        _orchNativeUnavailableLogged = true;
+        log(
+          `[orch-native] addon unavailable — dropping ${batch.length} journal record(s) (${probe?.fallbackReason ?? 'loadNative returned no native impl'})`,
+        );
+      }
+      return null;
+    }
+    const sessionId = String(runId ?? batch.find((r) => r && r.runId)?.runId ?? '');
+    const session = new probe.impl.OrchestrationSession(sessionId);
+    let recorded = 0;
+    for (const record of batch) {
+      const event = toRustSessionEvent(record);
+      if (!event) continue; // unknown kind — nothing to journal
+      session.recordJson(JSON.stringify(event));
+      recorded += 1;
+    }
+    const digest = session.digestHex();
+    log(`[orch-native] drained run=${sessionId || '?'} events=${recorded}/${batch.length} digest=${digest}`);
+    return { runId: sessionId, recorded, digest };
+  } catch (err) {
+    // Best-effort: DROP the batch (audit sidecar #4 — unshifting on error let
+    // the queue grow unbounded). The journal path must never break the agent
+    // run, so failures stop at one log line.
+    log(
+      `[orch-native] drain failed (dropped ${batch.length} record(s)): ${err instanceof Error ? err.message : String(err)}`,
+    );
+    return null;
+  }
+}
 const EDIT_PROPOSAL_TIMEOUT_MS = 5 * 60 * 1000;
 const EDIT_FILE_TOOLS = new Set(['write_file', 'replace_file_content']);
 // v1.0.0 deep-review fix (BUG-3): mirror the frontend read cap (5 MiB) so an
@@ -473,7 +722,11 @@ async function proposeEditToClient(toolName, input, runId) {
       }
     }, EDIT_PROPOSAL_TIMEOUT_MS);
     pendingEditProposals.set(proposalId, { resolve, runId, timer });
-    broadcast('edit_proposal', {
+    // Security (audit sidecar #2): edit proposals carry full file contents
+    // (originalContent/proposedContent) and gate a human diff review — emit to
+    // the desktop room ONLY, never to paired devices. Mirrors require_approval /
+    // require_file_approval / pairing_request, which all use emitToDesktop.
+    emitToDesktop('edit_proposal', {
       proposalId,
       runId,
       kind: toolName,
@@ -555,6 +808,52 @@ function pruneEditCheckpoints() {
 globalThis.broadcastCostTelemetryHandler = (data) => {
   broadcast('cost_telemetry', data);
 };
+
+// =============================================================================
+// B1 — Monitoring producer (packages/monitoring, lazy + best-effort).
+// The dashboard (MonitoringView) renders ONE shared UsageTelemetry in the
+// renderer; this sidecar is the real event producer. We lazily load the
+// monitoring dist (relative path — same frozen-deps reason as loadMcp above:
+// apps/desktop does not declare @ghita/monitoring), keep a single enabled
+// instance, and register a CostSurface on globalThis.costReportHandler so any
+// ai-engine TokenUsageTracker run scope forwards its RunCostReport here.
+// Every hook is try/catch-wrapped: monitoring must never break chat/agent
+// flow, and failure leaves the dashboard empty exactly as before.
+// =============================================================================
+const monitoringState = { telemetry: null, costSurface: null };
+let _monitoringPromise = null;
+function getMonitoring() {
+  if (!_monitoringPromise) {
+    _monitoringPromise = (async () => {
+      const mod = await import('../../../../packages/monitoring/dist/index.js');
+      const telemetry = new mod.UsageTelemetry({ enabled: true });
+      const costSurface = new mod.CostSurface({ telemetry });
+      mod.registerCostSurface(costSurface);
+      monitoringState.telemetry = telemetry;
+      monitoringState.costSurface = costSurface;
+      log('Monitoring producer ready (UsageTelemetry + CostSurface).');
+      return monitoringState;
+    })().catch((err) => {
+      _monitoringPromise = null;
+      log(`Monitoring producer unavailable (dashboard stays empty): ${err.message}`);
+      return null;
+    });
+  }
+  return _monitoringPromise;
+}
+function trackMonitoring(event) {
+  try {
+    const telemetry = monitoringState.telemetry;
+    if (!telemetry) {
+      void getMonitoring();
+      return;
+    }
+    telemetry.track(event);
+  } catch {
+    // Monitoring is best-effort only.
+  }
+}
+void getMonitoring();
 
 // --- Pairing Code ---
 function generatePairingCode() {
@@ -1060,7 +1359,7 @@ function activeApiProviderConfigs() {
 }
 
 function syncApiConfigToOrchestrator(preferredProvider) {
-  const orchestrator = grpcServerInstance?.orchestrator;
+  const orchestrator = orchestratorInstance;
   if (!orchestrator) return null;
 
   const configs = activeApiProviderConfigs();
@@ -1638,10 +1937,10 @@ function registerSocketEvents(socket, isCloud = false) {
   createCrewWorkflowHandlers({
     loadEngine: loadAgents,
     orchestratorChat: async (chatMessages, opts = {}) => {
-      if (!grpcServerInstance || !grpcServerInstance.orchestrator) {
+      if (!orchestratorInstance) {
         throw new Error('AI provider not initialized — configure a provider in Settings first.');
       }
-      return await grpcServerInstance.orchestrator.chat(chatMessages, {
+      return await orchestratorInstance.chat(chatMessages, {
         provider: opts.provider,
         model: opts.model,
         tools: opts.tools ?? [],
@@ -1685,8 +1984,12 @@ function registerSocketEvents(socket, isCloud = false) {
     if (!getAuthorizedClient()) return;
 
     const task = data?.task || '';
-    const maxIterations = data?.maxIterations || 3;
-    const costLimitUsd = data?.costLimitUsd || 0.1;
+    // Security (audit sidecar #6): clamp caller-supplied loop bounds so a paired
+    // device cannot set unbounded maxIterations/costLimitUsd and burn the user's
+    // API key. Mirrors agent_run's maxIterations clamp (1..50); cost capped at
+    // $5/run (generous for a self-heal loop, but finite).
+    const maxIterations = Math.max(1, Math.min(50, Math.trunc(Number(data?.maxIterations)) || 3));
+    const costLimitUsd = Math.max(0, Math.min(5, Number(data?.costLimitUsd)) || 0.1);
 
     log(`Running Ralph Loop for task: "${task}"`);
 
@@ -1698,9 +2001,9 @@ function registerSocketEvents(socket, isCloud = false) {
     });
 
     try {
-      if (grpcServerInstance && grpcServerInstance.orchestrator) {
+      if (orchestratorInstance) {
         const { RalphLoopManager } = await loadAiEngine();
-        const ralph = new RalphLoopManager(grpcServerInstance.orchestrator, {
+        const ralph = new RalphLoopManager(orchestratorInstance, {
           maxIterations,
           costLimitUsd,
         });
@@ -1852,7 +2155,8 @@ function registerSocketEvents(socket, isCloud = false) {
 
   // Skill Execution Proxying
   socket.on('run_skill', async (data, callback) => {
-    if (!getAuthorizedClient()) {
+    const auth = getAuthorizedClient();
+    if (!auth) {
       const errResult = {
         success: false,
         error: 'Unauthorized: pair the device before running skills',
@@ -1866,7 +2170,35 @@ function registerSocketEvents(socket, isCloud = false) {
     log(`[run_skill] Requested ${skillId} with inputs: ${JSON.stringify(input)}`);
     try {
       const registry = await getOrCreateNodeRegistry();
-      const result = await registry.run(skillId, { input });
+      // Security (audit sidecar #1): a paired DEVICE must not silently run
+      // input-control skills (computer/browser categories, or any skill marked
+      // dangerous) that drive the desktop — that bypasses the per-action
+      // approval gate mobile_touch/type/key already enforce. Desktop is trusted
+      // (computer-use is its core feature); a device requires desktop approval
+      // per run. Read-only skills stay device-runnable by design.
+      const skill = registry.get(skillId);
+      const isInputControl =
+        !!skill &&
+        (skill.dangerous === true ||
+          skill.category === 'computer' ||
+          skill.category === 'browser');
+      let approved = true;
+      if (isInputControl && !auth.isDesktop) {
+        approved = await approveRemoteInputHandler(
+          `run skill "${skill?.name || skillId}"`,
+          `device "${auth.senderName}" requests ${skill?.category || 'skill'} skill execution`,
+        );
+        if (!approved) {
+          const rejected = {
+            success: false,
+            error: 'Remote skill run rejected at desktop.',
+          };
+          if (typeof callback === 'function') callback(rejected);
+          else socket.emit('run_skill_result', { id: skillId, result: rejected });
+          return;
+        }
+      }
+      const result = await registry.run(skillId, { input, approved });
       log(`[run_skill] Result: success=${result.success}`);
       if (typeof callback === 'function') {
         callback(result);
@@ -2085,7 +2417,11 @@ function registerSocketEvents(socket, isCloud = false) {
   // this, the UI would optimistically mark a file saved even though the
   // sidecar never wrote it.
   socket.on('edit_proposal_response', (data, ack) => {
-    if (!getAuthorizedClient()) {
+    // Security (audit sidecar #2): resolving the edit-review gate is a human
+    // desktop action — desktop-only, consistent with approve_command /
+    // reject_command (allowDevice:false). A paired device must never approve
+    // or reject a proposed diff.
+    if (!getAuthorizedClient({ allowDevice: false })) {
       if (typeof ack === 'function') ack({ ok: false, reason: 'unauthorized' });
       return;
     }
@@ -2122,7 +2458,8 @@ function registerSocketEvents(socket, isCloud = false) {
 
   // Local Agentic Execution (durable ReAct loop)
   socket.on('agent_run', async (data) => {
-    if (!getAuthorizedClient()) return;
+    const authorized = getAuthorizedClient();
+    if (!authorized) return;
     if (activeAgentRun) {
       socket.emit('chat_error', {
         message: `Another agent run is already active (${activeAgentRun.runId ?? 'starting'}).`,
@@ -2139,7 +2476,10 @@ function registerSocketEvents(socket, isCloud = false) {
     const provider = data?.provider;
     const model = data?.model;
     const apiKey = data?.apiKey;
-    const permissionMode = data?.permissionMode || 'custom';
+    // Paired devices must never self-escalate: force 'custom' (edit-review
+    // gate on) regardless of payload; only the trusted desktop socket may
+    // request 'auto'.
+    const permissionMode = authorized.isDesktop ? (data?.permissionMode || 'custom') : 'custom';
     const resumeRunId =
       typeof data?.resumeRunId === 'string' && data.resumeRunId.length > 0
         ? data.resumeRunId
@@ -2182,6 +2522,14 @@ function registerSocketEvents(socket, isCloud = false) {
     const baseUrl = data?.baseUrl;
 
     log(`Running Agentic ReAct loop ${runId} for task: "${task}"`);
+    orchJournal('SessionStarted', { runId, resumed: Boolean(resumeFrom), maxIterations });
+    trackMonitoring({
+      name: 'agent.run.started',
+      category: 'agent',
+      success: true,
+      meta: { runId, resumed: Boolean(resumeFrom) },
+    });
+    orchJournal('UserMessage', { runId, task });
     broadcast('chat_start', {
       text: `🤖 [GHITA ReAct] Đang bắt đầu thực hiện vòng lặp Agentic ReAct cho tác vụ: "${task}"`,
       senderId: 'system',
@@ -2192,20 +2540,46 @@ function registerSocketEvents(socket, isCloud = false) {
 
     let runInterrupted = false;
     try {
-      if (grpcServerInstance && grpcServerInstance.orchestrator) {
-        // Sync API credentials dynamically if passed
+      if (orchestratorInstance) {
+        // Sync API credentials dynamically if passed.
+        // SECURITY: only the trusted desktop socket may override the
+        // endpoint/key. A paired device must never redirect the real API key
+        // to an attacker baseUrl (key exfiltration) or point the provider at
+        // loopback/private/metadata addresses (SSRF via the provider fetch).
+        // Devices keep provider/model selection (passed through below); only
+        // the credential/endpoint override is skipped, and the run continues
+        // with the already-registered provider config.
         if (provider && (apiKey || baseUrl)) {
-          try {
-            const registry = grpcServerInstance.orchestrator.getRegistry();
-            registry.registerFromConfig({
-              type: provider,
-              apiKey: apiKey || '',
-              baseUrl: baseUrl || '',
-              defaultModel: model || '',
-            });
-            log(`Synced credentials for provider: ${provider}`);
-          } catch (e) {
-            log(`Failed to sync provider credentials: ${e.message}`);
+          if (!authorized.isDesktop) {
+            log(`Ignored provider credential override from paired device for provider: ${provider}`);
+          } else {
+            try {
+              // Desktop: never let baseUrl point at private/reserved/metadata
+              // hosts. Reuse the ai-engine SSRF guard (same checks as the
+              // web_fetch tool: scheme allowlist, metadata names, private-IP
+              // literal + DNS resolution). assertSafeFetchUrl is not
+              // re-exported from the @ghita/ai-engine barrel, so import the
+              // dist submodule directly — same relative-dist pattern already
+              // used for @ghita/mcp below (loadMcp). esbuild bundles this
+              // dynamic import into server.bundle.mjs; when the sidecar runs
+              // unbundled from the repo it resolves the same dist file.
+              // Failure (unsafe/unresolvable URL, or guard unavailable)
+              // fails closed: skip the sync and run with existing config.
+              if (typeof baseUrl === 'string' && baseUrl) {
+                const { assertSafeFetchUrl } = await import('../../../../packages/ai-engine/dist/tools/web-fetch.js');
+                await assertSafeFetchUrl(baseUrl);
+              }
+              const registry = orchestratorInstance.getRegistry();
+              registry.registerFromConfig({
+                type: provider,
+                apiKey: apiKey || '',
+                baseUrl: baseUrl || '',
+                defaultModel: model || '',
+              });
+              log(`Synced credentials for provider: ${provider}`);
+            } catch (e) {
+              log(`Failed to sync provider credentials: ${e.message}`);
+            }
           }
         }
 
@@ -2219,7 +2593,7 @@ function registerSocketEvents(socket, isCloud = false) {
         // Compose workspace/web tools with code intelligence and explicitly
         // enabled host skills. Browser and computer-use adapters remain lazy.
         const tools = [
-          ...grpcServerInstance.orchestrator.builtInTools.map((t) => ({
+          ...orchestratorInstance.builtInTools.map((t) => ({
             name: t.name,
             description: t.description,
             parameters: t.parameters,
@@ -2227,7 +2601,9 @@ function registerSocketEvents(socket, isCloud = false) {
               // v1.0.0 Antigravity gate: file edits go through the diff-review
               // flow unless the run explicitly uses `auto` permission mode.
               if (EDIT_FILE_TOOLS.has(t.name) && permissionMode !== 'auto') {
+                orchJournal('ApprovalRequested', { runId, kind: 'edit_proposal', tool: t.name, path: input.filePath });
                 const proposal = await proposeEditToClient(t.name, input, runId);
+                orchJournal('ApprovalDecided', { runId, kind: 'edit_proposal', tool: t.name, accepted: proposal.accepted });
                 if (!proposal.accepted) {
                   return `Permission Denied: The user reviewed the proposed diff for "${input.filePath}" and REJECTED it. Do not retry the identical edit unchanged — ask the user what to adjust, or take a different approach.`;
                 }
@@ -2557,7 +2933,7 @@ State your reasoning step by step, then invoke a tool call. Repeat this cycle un
             let res;
             try {
               res = await Promise.race([
-                grpcServerInstance.orchestrator.chat(chatMessages, {
+                orchestratorInstance.chat(chatMessages, {
                   provider,
                   model,
                   tools: tools.map((tool) => ({
@@ -2612,14 +2988,24 @@ State your reasoning step by step, then invoke a tool call. Repeat this cycle un
           childRegistry.clear();
         };
 
-        const agentPromise = agent.run(task, {
+        // T2 — TokenUsageTracker run scope around the ReAct loop: every LLM
+        // step (llmCall → orchestrator.chat → cost middleware) is attributed
+        // to this runId; on scope exit the RunCostReport is emitted through
+        // globalThis.costReportHandler (sidecar CostSurface wired by B1 in
+        // getMonitoring()). run() has an internal finally — the scope closes
+        // and the report fires even when agent.run rejects.
+        const { tokenUsageTracker } = await loadAiEngine();
+        const agentPromise = tokenUsageTracker.run(() => agent.run(task, {
           onStepStart: (step, action) => {
+            orchJournal('ToolCallRequested', { runId, step, tool: action?.tool, action });
             broadcast('agent_step_start', { step, action });
             broadcast('chat_chunk', {
               text: `\n🤔 *[Bước ${step + 1}] Suy nghĩ...* Gọi công cụ \`${action.tool}\`...\n`,
             });
           },
           onStepEnd: (step, observation) => {
+            orchJournal('ToolResultReceived', { runId, step, observation });
+            orchJournal('AssistantDelta', { runId, step, text: observation });
             broadcast('agent_step_end', { step, observation });
             const preview =
               observation.length > 500
@@ -2630,12 +3016,22 @@ State your reasoning step by step, then invoke a tool call. Repeat this cycle un
             });
           },
           onToolCall: (tool, input) => {
+            orchJournal('ToolCallRequested', { runId, tool, input });
             broadcast('agent_tool_call', { tool, input });
           },
           onToolResult: (tool, result) => {
+            orchJournal('ToolResultReceived', { runId, tool, result });
             broadcast('agent_tool_result', { tool, result });
           },
-        });
+        }), { runId });
+        // Audit sidecar #5: if the timeout wins the race below, agentPromise can
+        // still reject LATER (orphaned) → unhandled rejection warning/crash.
+        // Attach a no-op catch so the abort/timeout path can't produce an
+        // unhandled rejection. (Deeper fix — making agent.run honor the
+        // AbortSignal mid-tool so the orphan stops side-effecting after
+        // activeAgentRun=null — lives in the packages/agents react loop;
+        // noted as follow-up, out of sidecar scope.)
+        agentPromise.catch(() => {});
         let agentTimeoutId;
         const timeoutPromise = new Promise((_, reject) => {
           agentTimeoutId = setTimeout(() => {
@@ -2666,6 +3062,24 @@ State your reasoning step by step, then invoke a tool call. Repeat this cycle un
         // Bug #18: emit `agent_run_done` *before* `chat_done` and tag
         // the final chat message with a `kind` so the React side knows
         // it is the agent-final message and does not double-render.
+        orchJournal('AssistantDelta', { runId, text: result.output });
+        orchJournal('SessionFinished', {
+          runId,
+          output: result.output,
+          iterations: result.iterations,
+          duration: result.duration,
+          stepsCount: result.steps.length,
+        });
+        trackMonitoring({
+          name: 'agent.run',
+          category: 'agent',
+          durationMs:
+            typeof result.duration === 'number' && Number.isFinite(result.duration)
+              ? result.duration
+              : undefined,
+          success: true,
+          meta: { runId, iterations: result.iterations },
+        });
         broadcast('agent_run_done', {
           runId: result.runId ?? runId,
           output: result.output,
@@ -2695,6 +3109,14 @@ ${result.output}`,
           ? 'interrupted'
           : 'failed';
       await agentRunJournal.markStatus(runId, finalStatus, errorMessage).catch(() => undefined);
+      orchJournal('ErrorOccurred', { runId, message: errorMessage, status: finalStatus });
+      trackMonitoring({
+        name: 'system.error',
+        category: 'system',
+        success: false,
+        meta: { runId, status: finalStatus, error: String(errorMessage).slice(0, 200) },
+      });
+      orchJournal('SessionFinished', { runId, status: finalStatus, error: errorMessage });
       log(`Error in agent run ${runId}: ${errorMessage}`);
       if (confirmationRequired) {
         socket.emit('agent_resume_confirmation_required', {
@@ -2725,6 +3147,14 @@ ${result.output}`,
       drainPendingEditProposals(runId);
       // v1.0.0 deep-review fix (BUG-B): keep the disk bounded.
       pruneEditCheckpoints();
+      // GĐ3-C / T4: hand this run's journal records to the native
+      // orchestration addon (absolute no-op unless GHITA_ORCH=native).
+      // Fire-and-forget on purpose: drainOrchJournal snapshots the queue
+      // synchronously before its first await, so a newer run appending can
+      // never lose or double-record events, and a slow native load can never
+      // stall this finalizer. It cannot reject (internal catch-all); the
+      // .catch is belt-and-braces, mirroring the monitoring hooks.
+      drainOrchJournal(runId).catch(() => undefined);
     }
   });
 
@@ -2734,6 +3164,15 @@ ${result.output}`,
     if (!authorized) return;
 
     const { device, isDesktop, senderId, senderName } = authorized;
+
+    // Security (audit sidecar #6): rate-limit DEVICE chat — each message kicks
+    // off an LLM stream (token spend), so a paired device must not spam chat to
+    // burn the user's API key unbounded. Desktop is trusted (unchanged). Reuses
+    // the existing sliding-window limiter (checkRateLimit), namespaced per sender.
+    if (!isDesktop && !checkRateLimit(`chat:${senderId}`)) {
+      socket.emit('error', { message: 'Too many chat messages — slow down.' });
+      return;
+    }
 
     if (data?.text) {
       log(`Chat from ${senderName}: ${data.text}`);
@@ -2786,29 +3225,45 @@ ${result.output}`,
           messages.push({ role: 'user', content: data.text });
         }
 
-        if (grpcServerInstance && grpcServerInstance.orchestrator) {
+        if (orchestratorInstance) {
           const persistedProvider = syncApiConfigToOrchestrator(data.provider);
           const selectedProvider = data.provider || persistedProvider?.type;
           const selectedModel = data.model || persistedProvider?.defaultModel;
-          const costTracker = grpcServerInstance.orchestrator.costTracker;
+          const costTracker = orchestratorInstance.costTracker;
           const costBefore =
             typeof costTracker?.getTotalCost === 'function' ? costTracker.getTotalCost() : 0;
 
-          const stream = grpcServerInstance.orchestrator.chatStream(messages, {
-            provider: selectedProvider || undefined,
-            model: selectedModel || undefined,
-          });
+          // T2 — TokenUsageTracker run scope around the WHOLE stream
+          // consumption: the for-await loop must live inside fn() so the cost
+          // middleware keeps the ALS context while chunks flow (wrapping only
+          // the chatStream() call would close the scope before consumption and
+          // record nothing). On scope exit the RunCostReport is emitted through
+          // globalThis.costReportHandler (sidecar CostSurface wired by B1).
+          // `fullResponse` is captured by closure (same variable as before);
+          // errors still propagate to the catch below — run() has an internal
+          // finally, so the scope closes and the report fires either way.
+          const { tokenUsageTracker } = await loadAiEngine();
+          const lastUsage = await tokenUsageTracker.run(
+            async () => {
+              const stream = orchestratorInstance.chatStream(messages, {
+                provider: selectedProvider || undefined,
+                model: selectedModel || undefined,
+              });
 
-          let lastUsage = null;
-          for await (const chunk of stream) {
-            if (chunk.content) {
-              fullResponse += chunk.content;
-              broadcast('chat_chunk', { text: chunk.content });
-            }
-            if (chunk.usage) {
-              lastUsage = chunk.usage;
-            }
-          }
+              let usage = null;
+              for await (const chunk of stream) {
+                if (chunk.content) {
+                  fullResponse += chunk.content;
+                  broadcast('chat_chunk', { text: chunk.content });
+                }
+                if (chunk.usage) {
+                  usage = chunk.usage;
+                }
+              }
+              return usage;
+            },
+            { runId: 'chat' },
+          );
 
           // Estimate tokens if API didn't provide usage
           const usage = lastUsage || {
@@ -2823,6 +3278,13 @@ ${result.output}`,
               : costBefore;
           const incrementalCost = Math.max(0, costAfter - costBefore);
 
+          // T2: the tokenUsageTracker run scope above (runId 'chat') already
+          // records this turn's real tokens + cost — the ai-engine cost
+          // middleware feeds every chatStream LLM call into the active ALS
+          // scope, emitted on exit via costReportHandler → CostSurface.recordTurn.
+          // The manual recordCostTurn that used to sit here double-counted the
+          // turn on the monitoring surface, so it is removed. `usage` and
+          // `incrementalCost` above are still used by the chat_done broadcast.
           broadcast('chat_done', {
             text: fullResponse,
             usage: {
@@ -2848,12 +3310,23 @@ ${result.output}`,
 
   // Screenshot
   socket.on(EVENTS.SCREENSHOT, async () => {
-    const device = getDevice();
-    if (!device) {
-      socket.emit(EVENTS.ERROR, { message: 'Unauthorized: Device is not paired' });
-      return;
-    }
+    const auth = getAuthorizedClient();
+    if (!auth) return;
     log(`Screenshot requested by ${socket.id}`);
+
+    // Desktop-initiated capture is the user's own hands. A paired device
+    // asking for the screen must be approved at the desktop first — pairing
+    // alone is not consent to be watched.
+    if (!auth.isDesktop) {
+      const approved = await approveRemoteInputHandler(
+        'take screenshot',
+        `from "${auth.senderName}"`,
+      );
+      if (!approved) {
+        socket.emit(EVENTS.ERROR, { message: 'Remote input rejected at desktop.' });
+        return;
+      }
+    }
     try {
       // T3.1 (v0.0.1): native Windows capture helper (bundled C# bat) —
       // screenshot-desktop npm package removed (GHSA-mh99).
@@ -2879,7 +3352,8 @@ ${result.output}`,
 
   // --- Phase 8: Mobile Remote Touch Interaction ---
   socket.on('mobile_touch', async (data) => {
-    if (!getAuthorizedClient()) return;
+    const auth = getAuthorizedClient();
+    if (!auth) return;
     if (!computerController) {
       socket.emit('error', { message: 'Computer-use adapter not available.' });
       return;
@@ -2887,6 +3361,22 @@ ${result.output}`,
 
     const { rx, ry, button, action } = data || {};
     if (typeof rx !== 'number' || typeof ry !== 'number') return;
+
+    // Desktop-initiated input is the user's own hands. Device input must be
+    // approved at the desktop for every action — pairing alone is not consent.
+    if (!auth.isDesktop) {
+      const approved = await approveRemoteInputHandler(
+        action === 'move' ? 'move pointer' : `click (${button || 'left'})`,
+        `rx=${rx.toFixed(3)} ry=${ry.toFixed(3)} from "${auth.senderName}"`,
+      );
+      if (!approved) {
+        socket.emit('mobile_touch_result', {
+          success: false,
+          error: 'Remote input rejected at desktop.',
+        });
+        return;
+      }
+    }
 
     try {
       // Ensure computer-use is initialized
@@ -2922,7 +3412,8 @@ ${result.output}`,
 
   // Mobile remote type text
   socket.on('mobile_type', async (data) => {
-    if (!getAuthorizedClient()) return;
+    const auth = getAuthorizedClient();
+    if (!auth) return;
     if (!computerController) {
       socket.emit('error', { message: 'Computer-use adapter not available.' });
       return;
@@ -2930,6 +3421,21 @@ ${result.output}`,
 
     const { text } = data || {};
     if (!text || typeof text !== 'string') return;
+
+    if (!auth.isDesktop) {
+      const preview = text.length > 40 ? `${text.slice(0, 40)}…` : text;
+      const approved = await approveRemoteInputHandler(
+        'type text',
+        `${text.length} chars from "${auth.senderName}": ${preview}`,
+      );
+      if (!approved) {
+        socket.emit('mobile_type_result', {
+          success: false,
+          error: 'Remote input rejected at desktop.',
+        });
+        return;
+      }
+    }
 
     try {
       await getOrCreateNodeRegistry();
@@ -2944,7 +3450,8 @@ ${result.output}`,
 
   // Mobile remote press key
   socket.on('mobile_key', async (data) => {
-    if (!getAuthorizedClient()) return;
+    const auth = getAuthorizedClient();
+    if (!auth) return;
     if (!computerController) {
       socket.emit('error', { message: 'Computer-use adapter not available.' });
       return;
@@ -2952,6 +3459,20 @@ ${result.output}`,
 
     const { key } = data || {};
     if (!key || typeof key !== 'string') return;
+
+    if (!auth.isDesktop) {
+      const approved = await approveRemoteInputHandler(
+        'press key',
+        `${key} from "${auth.senderName}"`,
+      );
+      if (!approved) {
+        socket.emit('mobile_key_result', {
+          success: false,
+          error: 'Remote input rejected at desktop.',
+        });
+        return;
+      }
+    }
 
     try {
       await getOrCreateNodeRegistry();
@@ -2999,9 +3520,19 @@ ${result.output}`,
 
   // Unpair
   socket.on(EVENTS.UNPAIR, (data) => {
-    if (!getAuthorizedClient()) return;
+    const auth = getAuthorizedClient();
+    if (!auth) return;
 
     const deviceId = data?.deviceId || getDevice()?.id;
+
+    // A device may only unpair itself; unpairing another device is a
+    // desktop-only action.
+    if (!auth.isDesktop && deviceId !== auth.device?.id) {
+      socket.emit(EVENTS.ERROR, {
+        message: 'Unauthorized: a device can only unpair itself',
+      });
+      return;
+    }
     if (deviceId) {
       const device = connectedDevices.get(deviceId);
       if (device) {
@@ -3161,9 +3692,14 @@ io.on('connection', (socket) => {
 
     // The raw device token never crosses the LAN in cleartext: it is sealed
     // with AES-256-GCM under a key derived from the pairing code, which both
-    // sides already share. A passive sniffer therefore captures only ciphertext.
+    // sides already share. Seal v:2 derives the key with PBKDF2-HMAC-SHA256
+    // (600_000 iterations, 32-byte key) from the pairing `code` verbatim and
+    // the random salt, so an offline brute-force over the ~30-bit pairing
+    // code is far more expensive than a single hash (v:1) — expensive, not
+    // impossible: the pairing code remains the bottleneck. A passive sniffer
+    // therefore captures only ciphertext.
     const salt = randomBytes(16);
-    const key = createHash('sha256').update(`${code}:${salt.toString('base64')}`).digest();
+    const key = pbkdf2Sync(code, salt, 600000, 32, 'sha256');
     const nonce = randomBytes(12);
     const seal = createCipheriv('aes-256-gcm', key, nonce);
     const ciphertext = Buffer.concat([seal.update(rawToken, 'utf8'), seal.final(), seal.getAuthTag()]);
@@ -3171,10 +3707,11 @@ io.on('connection', (socket) => {
       deviceName: 'GHITA Desktop',
       deviceId: device.id,
       authTokenCipher: {
-        v: 1,
+        v: 2,
         salt: salt.toString('base64'),
         nonce: nonce.toString('base64'),
         payload: ciphertext.toString('base64'),
+        iter: 600000,
       },
     });
 
@@ -3248,7 +3785,7 @@ if (typeof pairingRefreshInterval.unref === 'function') {
   pairingRefreshInterval.unref();
 }
 
-let grpcServerInstance = null;
+let orchestratorInstance = null;
 
 // --- Graceful shutdown ---
 function shutdown(signal) {
@@ -3278,18 +3815,7 @@ function shutdown(signal) {
     });
   };
 
-  if (grpcServerInstance) {
-    grpcServerInstance
-      .stop()
-      .then(closeHttp)
-      .catch((err) => {
-        log(`Error during gRPC Server shutdown: ${err.message}`);
-        clearTimeout(forceExitTimeout);
-        process.exit(1);
-      });
-  } else {
-    closeHttp();
-  }
+  closeHttp();
 }
 
 process.on('SIGTERM', () => shutdown('SIGTERM'));
@@ -3353,6 +3879,24 @@ httpServer.on('listening', async () => {
   const ip = getLocalIP();
   log(`Server listening on ${HOST}:${activePort}`);
   log(`Local IP: ${ip}`);
+  // Audit sidecar #3 (interim mitigation — full fix needs infra + device coordination):
+  // LAN mode binds 0.0.0.0 over PLAINTEXT ws/http (no TLS). Device pairing seals the
+  // rawToken with AES-256-GCM under key = PBKDF2-HMAC-SHA256(code, salt, 600_000)
+  // (seal v:2), which makes offline brute-force of the pairing code far more
+  // expensive than the old single-hash v:1 derivation. But the pairing `code`
+  // (pair event) and salt/nonce/payload (pair_confirm) still cross the wire
+  // in-band and the code is only ~30 bits, so a passive LAN sniffer still has a
+  // bounded offline attack against the seal, and chat traffic itself remains
+  // plaintext on the LAN. Only use LAN mode on a trusted network. The real fix
+  // is wss/TLS for LAN (sidecar audit #3). LAN is off by default → loopback only.
+  if (LAN_ENABLED) {
+    log(
+      '⚠️  SECURITY (LAN mode): bound to 0.0.0.0 over plaintext ws/http (no TLS). The pairing-token ' +
+        'seal is v:2 (PBKDF2-HMAC-SHA256, 600k iterations), so offline brute-force is much more expensive — ' +
+        'but the pairing code is still only ~30 bits and chat traffic stays plaintext on the LAN. ' +
+        'Use LAN only on a trusted network. Full fix = sidecar audit #3 (wss/TLS for LAN).',
+    );
+  }
   // P2-1 (deep review pass #2): announce the actual port over IPC so the
   // Tauri host can update ServerState.port. The Rust side may have asked
   // for a different port (find_free_port races) — this is the source of
@@ -3366,9 +3910,9 @@ httpServer.on('listening', async () => {
   const code = getCode();
   log(`Pairing code: ${code}`);
   publishToCloudDiscovery();
-  // Khởi động gRPC Server (lazy-load ai-engine)
+  // Khởi tạo Orchestrator (lazy-load ai-engine)
   try {
-    const { ConfigLoader, Orchestrator, GrpcServer } = await loadAiEngine();
+    const { ConfigLoader, Orchestrator } = await loadAiEngine();
     const configLoader = new ConfigLoader();
     const localConfig = configLoader.load();
     const providerConfigs = configLoader.toProviderConfigs(localConfig);
@@ -3379,37 +3923,11 @@ httpServer.on('listening', async () => {
       routing: localConfig.agentRouting,
     });
 
-    grpcServerInstance = new GrpcServer(orchestrator);
+    orchestratorInstance = orchestrator;
     syncApiConfigToOrchestrator();
-
-    // Cố gắng khởi động gRPC, tự động thử cổng tiếp theo nếu bận
-    let grpcPort = 50051;
-    let grpcStarted = false;
-    let actualGrpcPort = 50051;
-
-    while (!grpcStarted && grpcPort < 50060) {
-      try {
-        actualGrpcPort = await grpcServerInstance.start(grpcPort);
-        log(`gRPC Server started successfully on port ${actualGrpcPort}`);
-        grpcStarted = true;
-      } catch (err) {
-        log(`Port ${grpcPort} busy for gRPC, trying ${grpcPort + 1}...`);
-        grpcPort++;
-      }
-    }
-
-    if (!grpcStarted) {
-      // P1-6 (deep review pass #2): don't silently keep running with a dead
-      // gRPC channel. Every ReAct orchestration call would silently no-op.
-      // Emit an IPC error so the Tauri host can surface the failure AND
-      // exit so the host restarts us against a fresh port allocation.
-      log(`Failed to start gRPC Server on ports 50051-50059`);
-      ipcEmit('server_error', { type: 'grpcUnavailable', ports: '50051-50059' });
-      process.exit(1);
-    }
   } catch (err) {
-    log(`Failed to configure and start gRPC Server: ${err.message}`);
-    ipcEmit('server_error', { type: 'grpcInitFailed', error: String(err.message ?? err) });
+    log(`Failed to initialize Orchestrator: ${err.message}`);
+    ipcEmit('server_error', { type: 'orchestratorInitFailed', error: String(err.message ?? err) });
     process.exit(1);
   }
 

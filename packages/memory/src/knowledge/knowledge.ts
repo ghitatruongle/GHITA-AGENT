@@ -7,7 +7,7 @@ import type {
   KnowledgeSearchResult,
   EmbeddingFunction,
 } from './types.js';
-import { cosineSimilarityJS, getNativeCosine } from '../semantic/rustAddon.js';
+import { batchCosineScores } from '../semantic/rustAddon.js';
 
 const TOKEN_PATTERN = /[\p{L}\p{N}_-]+/gu;
 
@@ -291,21 +291,29 @@ export class KnowledgeEngine {
     options: SearchOptions,
   ): Promise<KnowledgeSearchResult[]> {
     const queryEmbedding = await (this.embeddingFn as EmbeddingFunction)(query);
-    const results: KnowledgeSearchResult[] = [];
 
+    // Collect the eligible chunks first (same filters, same Map order),
+    // then score the whole block in one native batch call with the JS
+    // per-chunk loop as fallback (batchCosineScores).
+    const eligible: Array<{ chunk: KnowledgeChunk; document: KnowledgeDocument }> = [];
     for (const chunk of this.chunks.values()) {
       if (!chunk.embedding) continue;
       const doc = this.documents.get(chunk.documentId);
       if (!doc) continue;
       if (options.type && doc.type !== options.type) continue;
+      eligible.push({ chunk, document: doc });
+    }
 
-      // Native SIMD cosine when the memory addon is present, JS fallback otherwise.
-      const nativeCosine = getNativeCosine();
-      const score = nativeCosine
-        ? nativeCosine(queryEmbedding, chunk.embedding)
-        : cosineSimilarityJS(queryEmbedding, chunk.embedding);
+    const scores = batchCosineScores(
+      queryEmbedding,
+      eligible.map((e) => e.chunk.embedding!),
+    );
+    const results: KnowledgeSearchResult[] = [];
+    for (let i = 0; i < eligible.length; i++) {
+      const score = scores[i] ?? 0;
       if (score >= minScore) {
-        results.push({ chunk, score, document: doc });
+        const { chunk, document } = eligible[i]!;
+        results.push({ chunk, score, document });
       }
     }
 

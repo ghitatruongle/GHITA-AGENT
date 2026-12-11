@@ -1,6 +1,6 @@
 {
   "name": "@ghita/mobile",
-  "version": "0.0.2-alpha",
+  "version": "0.0.2-beta",
   "private": true,
   "description": "Ghita Agent — Mobile Remote Control (React Native Android, minSdk=28)",
   "scripts": {

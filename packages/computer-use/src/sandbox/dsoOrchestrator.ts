@@ -16,6 +16,56 @@ import {
 import { SandboxLogger } from './sandboxLogger.js';
 import { randomBytes } from 'node:crypto';
 
+/** Host paths that must never be mountable into a sandbox container. */
+const FORBIDDEN_HOST_PATHS = [
+  '/etc',
+  '/proc',
+  '/sys',
+  '/dev',
+  '/boot',
+  '/root',
+  '/var/run/docker.sock',
+  '/run/docker.sock',
+  '\\\\.\\pipe\\docker_engine',
+  'c:/windows',
+  'c:/windows/system32',
+] as const;
+
+/** Exact-string host roots that are refused (never prefix-matched). */
+const FORBIDDEN_HOST_ROOTS = ['/', 'c:'] as const;
+
+function assertSafeHostPath(hostPath: string): void {
+  if (!hostPath || typeof hostPath !== 'string') {
+    throw new Error('Sandbox volume mount requires a host path.');
+  }
+  // Traversal would let a tool escape whatever directory the caller intended.
+  if (hostPath.includes('..')) {
+    throw new Error(`Refusing sandbox mount with path traversal: ${hostPath}`);
+  }
+  const normalized = hostPath.replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
+  if (normalized === '') {
+    throw new Error('Refusing sandbox mount of the filesystem root.');
+  }
+  if ((FORBIDDEN_HOST_ROOTS as readonly string[]).includes(normalized)) {
+    throw new Error(`Refusing sandbox mount of protected host path: ${hostPath}`);
+  }
+  for (const forbidden of FORBIDDEN_HOST_PATHS) {
+    const f = forbidden.replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
+    if (normalized === f || normalized.startsWith(`${f}/`)) {
+      throw new Error(`Refusing sandbox mount of protected host path: ${hostPath}`);
+    }
+  }
+}
+
+function assertSafeContainerPath(containerPath: string): void {
+  if (!containerPath || !containerPath.startsWith('/')) {
+    throw new Error(`Sandbox mount target must be an absolute path: ${containerPath}`);
+  }
+  if (containerPath.includes('..')) {
+    throw new Error(`Refusing sandbox mount target with traversal: ${containerPath}`);
+  }
+}
+
 /**
  * DSO — Dynamic Sandbox Orchestrator
  *
@@ -47,17 +97,22 @@ export class DSOOrchestrator {
     }
 
     try {
+      // The sandbox network is for sandbox↔sandbox traffic only. It is NOT
+      // bridged to the outside world: `Internal: true` removes the gateway, and
+      // ICC stays off so one compromised container cannot reach its neighbours.
+      // Containers that genuinely need egress get an explicit allowNetwork
+      // container config, which is a separate reviewable decision.
       const network = await this.docker.createNetwork({
         Name: networkName,
         Driver: 'bridge',
-        Internal: false, // Cho phép truy cập mạng ngoài
+        Internal: true,
         Labels: {
           [GHITA_SANDBOX_LABEL]: this.sandboxId,
           'ghita-network-role': name,
         },
         Options: {
-          'com.docker.network.bridge.enable_icc': 'true', // Inter-container communication
-          'com.docker.network.bridge.enable_ip_masquerade': 'true',
+          'com.docker.network.bridge.enable_icc': 'false',
+          'com.docker.network.bridge.enable_ip_masquerade': 'false',
         },
       });
 
@@ -111,6 +166,22 @@ export class DSOOrchestrator {
       AutoRemove: false, // Giữ lại để inspect logs
 
       RestartPolicy: { Name: 'no', MaximumRetryCount: 0 },
+
+      // Drop every Linux capability and forbid regaining them. A sandbox that
+      // starts as root inside its own namespace still cannot chown/mount/…
+      // the host or escape via setuid helpers.
+      CapDrop: ['ALL'],
+      SecurityOpt: ['no-new-privileges:true'],
+
+      // Read-only root filesystem is opt-out rather than opt-in so a container
+      // that never asked for writes cannot scribble on its image layer.
+      ReadonlyRootfs: config.readOnlyRootfs !== false,
+
+      // No host PID/network/IPC namespaces. This is what actually contains a
+      // container breakout attempt to the sandbox, not the network flags alone.
+      PidMode: undefined,
+      IpcMode: 'private',
+      Privileged: false,
     };
 
     const container = await this.docker.createContainer({
@@ -186,7 +257,14 @@ export class DSOOrchestrator {
   private buildVolumeBinds(volumes?: VolumeMount[]): string[] {
     if (!volumes || volumes.length === 0) return [];
 
-    return volumes.map((v) => `${v.hostPath}:${v.containerPath}${v.readOnly ? ':ro' : ''}`);
+    // Every bind is attacker-adjacent input (a tool call can suggest a mount).
+    // Rules: absolute path, no traversal, no host-critical paths, no docker
+    // socket, and read-only unless the caller explicitly asked otherwise.
+    return volumes.map((v) => {
+      assertSafeHostPath(v.hostPath);
+      assertSafeContainerPath(v.containerPath);
+      return `${v.hostPath}:${v.containerPath}${v.readOnly === false ? '' : ':ro'}`;
+    });
   }
 
   private buildPortBindings(ports?: PortMapping[]): Docker.PortMap {
@@ -197,7 +275,9 @@ export class DSOOrchestrator {
       const key = `${p.containerPort}/${p.protocol || 'tcp'}`;
       bindings[key] = [
         {
-          HostIp: '0.0.0.0',
+          // Loopback only: a sandbox port must never be reachable from the LAN
+          // just because a tool asked to expose it.
+          HostIp: '127.0.0.1',
           HostPort: String(p.hostPort || ''),
         },
       ];

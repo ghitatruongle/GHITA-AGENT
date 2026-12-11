@@ -38,6 +38,13 @@ jobs:
       - name: Install
         run: pnpm install --frozen-lockfile
 
+      - name: i18n source-of-truth and generated-type gates
+        run: |
+          pnpm i18n:check
+          pnpm i18n:types:check
+          pnpm --filter @ghita/i18n test
+          pnpm --filter @ghita/i18n build
+
       - name: G1 — Bug→test mapping gate
         run: node scripts/check-bug-tests.mjs
 

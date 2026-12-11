@@ -55,8 +55,7 @@ pnpm --filter @ghita/mobile android
 ## VSCode Extension
 
 ```bash
-pnpm --filter @ghita/vscode-extension package
-code --install-extension apps/vscode-extension/vsix/*.vsix
+pnpm --filter @ghita/vscode-extension build
 ```
 
 ---
@@ -96,7 +95,7 @@ code --install-extension apps/vscode-extension/vsix/*.vsix
 ### 3. Tối ưu hóa Monorepo & Khắc phục lỗi build
 
 - **Lỗi chiếm dụng cổng (Port Conflict)**:
-  - Mặc định sidecar daemon Node.js chạy trên cổng `8080` (hoặc cổng tự động dò tìm kế tiếp). Nếu cổng bị chiếm dụng, daemon sẽ tự động chọn cổng trống kế tiếp và thông báo qua tệp tin `.ghita/port.json`.
+  - Mặc định sidecar daemon Node.js chạy trên cổng `8080` (hoặc cổng tự động dò tìm kế tiếp). Nếu cổng bị chiếm dụng, daemon sẽ tự động chọn cổng trống kế tiếp.
 - **Làm sạch và đồng bộ lại dependencies**:
   ```bash
   pnpm clean:all

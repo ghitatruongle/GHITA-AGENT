@@ -4,6 +4,10 @@ import path from 'node:path';
 import type { SaaSConnection, SaaSAppDefinition } from './saas-apps-registry.js';
 import { SAAS_APPS } from './saas-apps-registry.js';
 
+// Exact-id index over the static SAAS_APPS table (ids are unique — see
+// composioAdapter's SAAS_APP_BY_ID). Built once at module load.
+const SAAS_APP_BY_ID = new Map(SAAS_APPS.map((app) => [app.id, app]));
+
 // Helper to generate base64url representation from a Buffer
 function base64url(buf: Buffer): string {
   return buf.toString('base64').replace(/\+/g, '-').replace(/\//g, '_').replace(/=/g, '');
@@ -373,7 +377,9 @@ export function discoverToolkitSlug(toolkitSlug: string): SaaSAppDefinition | un
     '',
   );
 
-  let match = SAAS_APPS.find((app) => app.id === clean);
+  // Exact-id hits go through a module-level index (SAAS_APPS ids are unique);
+  // only the fuzzy fallback in the `if` below still scans linearly.
+  let match = SAAS_APP_BY_ID.get(clean);
   if (!match) {
     match = SAAS_APPS.find((app) => app.id.includes(clean) || clean.includes(app.id));
   }

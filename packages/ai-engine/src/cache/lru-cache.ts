@@ -19,11 +19,18 @@ const DEFAULT_CONFIG: LRUCacheConfig = {
 /**
  * LRU cache with TTL expiration and event-driven invalidation.
  * Uses a doubly-linked list for O(1) LRU operations.
+ *
+ * The list nodes live in `map` (each CacheEntry carries prev/next), so no
+ * parallel `string[]` ordering array is needed — that array made every access
+ * O(n) via `indexOf` + `splice`, which defeats the point of an LRU cache.
  */
 export class LRUCache<T = unknown> {
   private config: LRUCacheConfig;
   private map = new Map<string, CacheEntry<T>>();
-  private order: string[] = []; // MRU at end, LRU at front
+  /** LRU end of the list (evicted first). */
+  private head: CacheEntry<T> | null = null;
+  /** MRU end of the list. */
+  private tail: CacheEntry<T> | null = null;
   private listeners = new Map<string, Set<CacheEventListener>>();
   private cleanupTimer: ReturnType<typeof setInterval> | null = null;
   private _stats: CacheStats;
@@ -104,13 +111,21 @@ export class LRUCache<T = unknown> {
     if (existing) {
       this.totalBytes += size - (existing.size ?? 0);
       this.map.set(key, entry);
+      // Keep the existing node position but refresh its pointers.
+      entry.prev = existing.prev ?? null;
+      entry.next = existing.next ?? null;
+      if (entry.prev) entry.prev.next = entry;
+      else this.head = entry;
+      if (entry.next) entry.next.prev = entry;
+      else this.tail = entry;
+      this.moveToMRU(key);
     } else {
       
       while (this.map.size >= this.config.maxSize) {
         this.evictOne();
       }
       this.map.set(key, entry);
-      this.order.push(key);
+      this.appendToMRU(entry);
       this.totalBytes += size;
       if (this.config.maxMemoryBytes > 0) {
         let guard = 0;
@@ -137,7 +152,7 @@ export class LRUCache<T = unknown> {
     const entry = this.map.get(key);
     const existed = this.map.delete(key);
     if (existed) {
-      this.order = this.order.filter((k) => k !== key);
+      if (entry) this.unlink(entry);
       this.totalBytes = Math.max(0, this.totalBytes - (entry?.size ?? 0));
       this._stats.deletes++;
     }
@@ -147,7 +162,8 @@ export class LRUCache<T = unknown> {
   clear(): void {
     const keys = Array.from(this.map.keys());
     this.map.clear();
-    this.order = [];
+    this.head = null;
+    this.tail = null;
     this.totalBytes = 0;
     if (keys.length > 0) {
       this.emit({ type: 'manual', keys });
@@ -163,9 +179,12 @@ export class LRUCache<T = unknown> {
       }
     }
     for (const key of keys) {
-      this.map.delete(key);
+      const entry = this.map.get(key);
+      if (entry) {
+        this.unlink(entry);
+        this.map.delete(key);
+      }
     }
-    this.order = this.order.filter((k) => !keys.includes(k));
     if (keys.length > 0) {
       this.emit({ type: 'tag', tag, keys });
     }
@@ -182,9 +201,12 @@ export class LRUCache<T = unknown> {
       }
     }
     for (const key of keys) {
-      this.map.delete(key);
+      const entry = this.map.get(key);
+      if (entry) {
+        this.unlink(entry);
+        this.map.delete(key);
+      }
     }
-    this.order = this.order.filter((k) => !keys.includes(k));
     if (keys.length > 0) {
       this.emit({ type: 'pattern', pattern: regex.source, keys });
     }
@@ -262,50 +284,65 @@ export class LRUCache<T = unknown> {
 
   // --- Private ---
 
+  /** Detach an entry from the LRU list. O(1). */
+  private unlink(entry: CacheEntry<T>): void {
+    const { prev, next } = entry;
+    if (prev) prev.next = next;
+    else this.head = next ?? null;
+    if (next) next.prev = prev;
+    else this.tail = prev ?? null;
+    entry.prev = null;
+    entry.next = null;
+  }
+
+  /** Append an entry at the MRU end. O(1). */
+  private appendToMRU(entry: CacheEntry<T>): void {
+    entry.prev = this.tail;
+    entry.next = null;
+    if (this.tail) this.tail.next = entry;
+    else this.head = entry;
+    this.tail = entry;
+  }
+
+  /** Move an existing entry to the MRU end. O(1). */
   private moveToMRU(key: string): void {
-    const idx = this.order.indexOf(key);
-    if (idx !== -1) {
-      this.order.splice(idx, 1);
-    }
-    this.order.push(key);
+    const entry = this.map.get(key);
+    if (!entry) return;
+    if (this.tail === entry) return;
+    this.unlink(entry);
+    this.appendToMRU(entry);
   }
 
   private evictOne(): void {
-    if (this.order.length === 0) return;
+    if (!this.head) return;
 
-    let victimKey: string | undefined;
+    let victim: CacheEntry<T> | undefined;
 
     switch (this.config.evictionPolicy) {
-      case 'lru': {
-        victimKey = this.order.shift();
+      case 'lru':
+      case 'fifo': {
+        victim = this.head;
         break;
       }
       case 'lfu': {
+        // Least-frequently-used still needs a scan; it is not the default path.
         let minHits = Infinity;
-        let minKey = this.order[0];
-        for (const k of this.order) {
-          const entry = this.map.get(k);
-          if (entry && entry.hitCount < minHits) {
-            minHits = entry.hitCount;
-            minKey = k;
+        for (let node: CacheEntry<T> | null | undefined = this.head; node; node = node.next) {
+          if (node.hitCount < minHits) {
+            minHits = node.hitCount;
+            victim = node;
           }
         }
-        victimKey = minKey;
-        this.order = this.order.filter((k) => k !== victimKey);
-        break;
-      }
-      case 'fifo': {
-        victimKey = this.order.shift();
         break;
       }
     }
 
-    if (victimKey) {
-      const victim = this.map.get(victimKey);
-      this.map.delete(victimKey);
-      this.totalBytes = Math.max(0, this.totalBytes - (victim?.size ?? 0));
+    if (victim) {
+      this.unlink(victim);
+      this.map.delete(victim.key);
+      this.totalBytes = Math.max(0, this.totalBytes - (victim.size ?? 0));
       this._stats.evictions++;
-      this.emit({ type: 'eviction', keys: [victimKey], reason: 'size' });
+      this.emit({ type: 'eviction', keys: [victim.key], reason: 'size' });
     }
   }
 
@@ -320,13 +357,11 @@ export class LRUCache<T = unknown> {
     for (const [key, entry] of this.map) {
       if (entry.expiresAt !== null && entry.expiresAt < now) {
         expiredKeys.push(key);
+        this.unlink(entry);
+        this.map.delete(key);
+        this.totalBytes = Math.max(0, this.totalBytes - (entry.size ?? 0));
       }
     }
-
-    for (const key of expiredKeys) {
-      this.map.delete(key);
-    }
-    this.order = this.order.filter((k) => !expiredKeys.includes(k));
 
     if (expiredKeys.length > 0) {
       this.emit({ type: 'ttl', keys: expiredKeys });

@@ -10,13 +10,11 @@ permissions:
 jobs:
   dependency-review:
     runs-on: ubuntu-latest
-    # TODO: remove once "Dependency graph" is enabled in the repo settings
-    # (Settings → Code security and analysis → Dependency graph). Until then
-    # the action reports "Dependency review is not supported on this repository"
-    # and fails; continue-on-error keeps the check green in the meantime.
-    # NOTE: this also masks real vulnerability findings — re-enable strict mode
-    # after enabling the graph.
-    continue-on-error: true
+    # The dependency graph must be enabled in repo settings for this action to
+    # work. Keep the job blocking: a dependency-review that cannot run is a gap
+    # in the security gate, and silently greening it hid real findings. Enable
+    # "Dependency graph" (Settings → Code security and analysis) to make this
+    # job pass; until then this PR check will be red on purpose.
     permissions:
       contents: read
       pull-requests: write

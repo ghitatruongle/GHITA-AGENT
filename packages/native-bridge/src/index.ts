@@ -45,8 +45,41 @@ export function unregisterNative(name: string): void {
   registered.delete(name);
 }
 
+/**
+ * The napi-rs platform suffixes that could hold an addon for this machine, in
+ * the order the running Node is most likely to load them.
+ *
+ * Windows has two ABIs: official Node.exe links the MSVC runtime, but napi
+ * addons cross that boundary through a plain-C entry point
+ * (`napi_register_module_v1`), so BOTH `-msvc` and `-gnu` builds load under
+ * the same Node.exe (verified on the dev fleet: audit-native-load requires
+ * the `-gnu` builds successfully). File order — not ABI compatibility —
+ * therefore decides which build the app actually runs, and an old `-msvc`
+ * leftover used to shadow a freshly rebuilt `-gnu` addon (two false-negative
+ * incidents: codegraph and store ran stale code while the audit passed).
+ *
+ * `-gnu` is probed FIRST on Windows because this project's Windows toolchain
+ * is MinGW: the msvc toolchain is broken on the dev box, so every `-msvc`
+ * file left in the tree is an unverifiable stale leftover — even when its
+ * mtime is newer than the `-gnu` build (observed: docloader, memory-napi).
+ * Freshness ordering was deliberately rejected for that reason; ABI
+ * preference is deterministic. On CI Windows runners only `-msvc` files
+ * exist (fresh checkout, .node files are gitignored), so the gnu candidate
+ * misses on existsSync and costs nothing — linux/macos orders are unchanged.
+ * Returns an empty list on platforms napi does not name.
+ */
+function targetTriples(): string[] {
+  if (typeof process === 'undefined') return [];
+  const { platform, arch } = process;
+  if (platform === 'win32') return [`win32-${arch}-gnu`, `win32-${arch}-msvc`];
+  if (platform === 'darwin') return [`darwin-${arch}`];
+  if (platform === 'linux') return [`linux-${arch}-gnu`, `linux-${arch}-musl`];
+  return [];
+}
+
 /** Candidate addon paths for a crate (incl. platform-named *.node outputs and production resources). */
 export function addonCandidates(name: string): string[] {
+  const triples = targetTriples();
   const candidates = [
     join(repoRoot, 'crates', name, 'target', 'release', 'index.node'),
     join(repoRoot, 'crates', name, 'index.node'),
@@ -61,11 +94,35 @@ export function addonCandidates(name: string): string[] {
     (process as unknown as { resourcesPath?: string }).resourcesPath
   ) {
     const resPath = (process as unknown as { resourcesPath: string }).resourcesPath;
+    // Packaging emits `<name>.<target-triple>.node`; try that first. Iterated
+    // in reverse because unshift puts the LAST element up front, so the first
+    // preferred triple ends up at the head of the list.
+    for (const triple of [...triples].reverse()) {
+      candidates.unshift(join(resPath, 'binaries', `${name}.${triple}.node`));
+    }
     candidates.push(join(resPath, 'binaries', `${name}.node`));
     candidates.push(join(resPath, `${name}.node`));
   }
 
-  // Any *.node emitted directly in the crate dir (e.g. secscan.win32-x64-gnu.node).
+  // Resolve by target triple before scanning a directory. Older builds dropped
+  // every ABI variant (`*.win32-x64-gnu.node` AND `*.win32-x64-msvc.node`) into
+  // the same folder, and a blind readdir could pick the wrong one. The triple
+  // loop below walks them in targetTriples() preference order (gnu before msvc
+  // on Windows), so a stale `-msvc` leftover can never be probed ahead of the
+  // `-gnu` build the machine's toolchain actually produces; `loadNative`'s
+  // try/catch still falls through to the next candidate if a probe fails.
+  if (triples.length > 0) {
+    for (const triple of triples) {
+      candidates.push(join(repoRoot, 'crates', name, `${name}.${triple}.node`));
+      candidates.push(
+        join(repoRoot, 'crates', name, 'target', 'release', `${name}.${triple}.node`),
+      );
+      candidates.push(join(repoRoot, 'apps', 'desktop', 'src-tauri', 'binaries', `${name}.${triple}.node`));
+    }
+    return candidates;
+  }
+
+  // Unknown platform: last-resort scan of whatever napi left behind.
   for (const dir of [
     join(repoRoot, 'crates', name),
     join(repoRoot, 'crates', name, 'target', 'release'),
@@ -114,7 +171,7 @@ export function isAddonBuilt(name: string): boolean {
   return addonCandidates(name).some((c) => existsSync(c));
 }
 
-export const NATIVE_BRIDGE_VERSION = '0.0.2-alpha';
+export const NATIVE_BRIDGE_VERSION = '0.0.2-beta';
 
 export * from './patch.js';
 export * from './pty-native.js';

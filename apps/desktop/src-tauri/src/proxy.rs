@@ -1,5 +1,5 @@
 use bytes::Bytes;
-use http::{Request, Response, StatusCode};
+use http::{HeaderMap, HeaderName, HeaderValue, Request, Response, StatusCode};
 use http_body_util::{BodyExt, Full, Limited};
 use hyper::body::Incoming;
 use hyper_util::rt::{TokioExecutor, TokioIo};
@@ -95,6 +95,61 @@ async fn create_validated_client(url: &reqwest::Url) -> Result<reqwest::Client, 
     builder
         .build()
         .map_err(|e| format!("Failed to build validated proxy client: {e}"))
+}
+
+/// Request headers forwarded from the preview webview to the upstream.
+///
+/// Allowlist (audit T1-M15): the proxy serves the in-app web preview
+/// (`useWebViewPanel.ts` navigates an iframe to `http://127.0.0.1:<port>/...`),
+/// so only headers a browser legitimately sends while loading/previewing a
+/// page belong here. Everything else is dropped — in particular every
+/// credential-shaped header (`authorization`, `cookie`, `x-api-key`,
+/// `x-ghita-session-token`, any `x-*-token`/`*-auth*` custom header) and all
+/// hop-by-hop headers (`connection`, `keep-alive`, `transfer-encoding`,
+/// `upgrade`, `te`, `trailer`, `proxy-authorization`, ...). The previous
+/// denylist copied any unknown header to the upstream, so a page/preview
+/// request could leak ambient desktop credentials to an arbitrary
+/// user/agent-configured upstream. `host` and `content-length` are excluded
+/// on purpose: reqwest recomputes both for the upstream request.
+///
+/// `origin`/`referer` are forwarded so previewed apps that check the
+/// embedding origin keep working; they carry no credential material.
+const FORWARDED_REQUEST_HEADERS: [&str; 21] = [
+    "accept",
+    "accept-language",
+    "accept-encoding",
+    "user-agent",
+    "content-type",
+    "origin",
+    "referer",
+    "referrer-policy",
+    "cache-control",
+    "pragma",
+    "if-match",
+    "if-none-match",
+    "if-modified-since",
+    "if-unmodified-since",
+    "if-range",
+    "range",
+    "dnt",
+    "sec-fetch-dest",
+    "sec-fetch-mode",
+    "sec-fetch-site",
+    "sec-fetch-user",
+];
+
+/// Filter incoming request headers down to `FORWARDED_REQUEST_HEADERS`.
+/// Extracted as a pure function so the allowlist policy is unit-testable
+/// without spinning up the proxy.
+fn allowlisted_request_headers(headers: &HeaderMap) -> Vec<(HeaderName, HeaderValue)> {
+    headers
+        .iter()
+        .filter(|(key, _)| {
+            let name = key.as_str().to_ascii_lowercase();
+            FORWARDED_REQUEST_HEADERS.contains(&name.as_str())
+        })
+        .map(|(key, value)| (key.clone(), value.clone()))
+        .collect()
 }
 
 fn strip_frame_headers(response: Response<Full<Bytes>>) -> Response<Full<Bytes>> {
@@ -195,24 +250,13 @@ async fn handle_proxy_request(
     // Build the request using reqwest
     let mut builder = body_client.request(method, &full_url);
 
-    // Copy original request headers, skipping hop-by-hop headers and ambient
-    // credentials — the preview proxy must never relay cookies/auth tokens to
-    // an arbitrary user- or agent-configured upstream.
-    const SKIPPED_HEADERS: [&str; 8] = [
-        "host",
-        "cookie",
-        "authorization",
-        "proxy-authorization",
-        "connection",
-        "keep-alive",
-        "transfer-encoding",
-        "upgrade",
-    ];
-    for (key, value) in headers.iter() {
-        let name = key.as_str().to_ascii_lowercase();
-        if !SKIPPED_HEADERS.contains(&name.as_str()) {
-            builder = builder.header(key.clone(), value.clone());
-        }
+    // Forward ONLY the allowlisted preview headers (see
+    // FORWARDED_REQUEST_HEADERS). Denylist forwarding leaked credential-shaped
+    // custom headers (x-api-key, x-ghita-session-token, ...) to an arbitrary
+    // user/agent-configured upstream, and hop-by-hop headers were only blocked
+    // by the handful of names remembered in the old skip list.
+    for (key, value) in allowlisted_request_headers(&headers) {
+        builder = builder.header(key, value);
     }
 
     if !body_bytes.is_empty() {
@@ -224,7 +268,7 @@ async fn handle_proxy_request(
     let request_future = builder.timeout(UPSTREAM_TIMEOUT).send();
 
     match request_future.await {
-        Ok(resp) => {
+        Ok(mut resp) => {
             let status = resp.status();
             let mut res_builder = Response::builder().status(status);
 
@@ -244,30 +288,47 @@ async fn handle_proxy_request(
                 }
             }
 
-            // Read the full body bytes (with size cap to prevent OOM)
-            // TODO(Phase 5): gzip-encode body_bytes here when the client sent
-            //   Accept-Encoding: gzip AND body_bytes.len() > 1024. Requires the
-            //   `flate2` crate. For now the body is sent uncompressed.
-            let body_bytes = match resp.bytes().await {
-                Ok(b) => {
-                    if b.len() > MAX_RESPONSE_BODY_SIZE {
-                        let mut resp = Response::new(Full::new(Bytes::from(format!(
-                            "Upstream response too large ({} bytes, max {})",
-                            b.len(),
-                            MAX_RESPONSE_BODY_SIZE
-                        ))));
-                        *resp.status_mut() = StatusCode::BAD_GATEWAY;
-                        return Ok(strip_frame_headers(resp));
+            // Stream the response body with a HARD cap (audit src-tauri #4):
+            // reqwest's Response::bytes() buffers the ENTIRE body into memory
+            // before any size check, so a malicious/compromised upstream could
+            // OOM the proxy. chunk() lets us stop at the cap. (The request path
+            // already caps via Limited::new + collect.)
+            // TODO(Phase 5): gzip-encode body_bytes when the client sent
+            //   Accept-Encoding: gzip AND body_bytes.len() > 1024.
+            let mut body_acc: Vec<u8> = Vec::new();
+            let mut overflow = false;
+            let mut read_err = None;
+            loop {
+                match resp.chunk().await {
+                    Ok(Some(chunk)) => {
+                        body_acc.extend_from_slice(&chunk);
+                        if body_acc.len() > MAX_RESPONSE_BODY_SIZE {
+                            overflow = true;
+                            break;
+                        }
                     }
-                    b
+                    Ok(None) => break,
+                    Err(e) => {
+                        read_err = Some(e);
+                        break;
+                    }
                 }
-                Err(e) => {
-                    let mut resp = Response::new(Full::new(Bytes::from(format!(
-                        "Failed to read upstream response body: {e}"
-                    ))));
-                    *resp.status_mut() = StatusCode::BAD_GATEWAY;
-                    return Ok(strip_frame_headers(resp));
-                }
+            }
+            let body_bytes = if let Some(e) = read_err {
+                let mut err_resp = Response::new(Full::new(Bytes::from(format!(
+                    "Failed to read upstream response body: {e}"
+                ))));
+                *err_resp.status_mut() = StatusCode::BAD_GATEWAY;
+                return Ok(strip_frame_headers(err_resp));
+            } else if overflow {
+                let mut err_resp = Response::new(Full::new(Bytes::from(format!(
+                    "Upstream response too large (max {} bytes)",
+                    MAX_RESPONSE_BODY_SIZE
+                ))));
+                *err_resp.status_mut() = StatusCode::BAD_GATEWAY;
+                return Ok(strip_frame_headers(err_resp));
+            } else {
+                Bytes::from(body_acc)
             };
 
             let response = match res_builder.body(Full::new(body_bytes)) {
@@ -303,32 +364,27 @@ pub async fn start_proxy_server(
     target_url: String,
     state: Arc<RwLock<ProxyState>>,
 ) -> Result<(), String> {
-    {
-        let s = state.read().await;
+    // Audit src-tauri #8: hold ONE write lock across check + bind + set-state.
+    // The old code checked is_running under a read lock, released it, then bound
+    // and set state under separate write locks — two concurrent starts (UI
+    // double-click / retry) could both pass the check, both bind, and the second
+    // would overwrite shutdown_tx/port, orphaning the first listener (its port
+    // held until process death). One critical section makes start atomic.
+    let (listener, mut shutdown_rx, local_port, state_clone) = {
+        let mut s = state.write().await;
         if s.is_running {
             return Err("Proxy already running".to_string());
         }
-    }
-
-    let addr = SocketAddr::from(([127, 0, 0, 1], port));
-    let listener = TcpListener::bind(addr).await.map_err(|e| e.to_string())?;
-
-    let local_port = listener.local_addr().map_err(|e| e.to_string())?.port();
-
-    {
-        let mut s = state.write().await;
+        let addr = SocketAddr::from(([127, 0, 0, 1], port));
+        let listener = TcpListener::bind(addr).await.map_err(|e| e.to_string())?;
+        let local_port = listener.local_addr().map_err(|e| e.to_string())?.port();
         s.is_running = true;
         s.port = local_port;
         s.target_url = target_url;
-    }
-
-    let (shutdown_tx, mut shutdown_rx) = tokio::sync::watch::channel(false);
-
-    let state_clone = state.clone();
-    {
-        let mut s = state.write().await;
+        let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
         s.shutdown_tx = Some(shutdown_tx);
-    }
+        (listener, shutdown_rx, local_port, state.clone())
+    };
 
     // Move listener into the spawned task so it's properly dropped when the task exits
     // NOTE: is_running is intentionally NOT checked here.
@@ -593,6 +649,112 @@ mod tests {
         let result = strip_frame_headers(response);
         // Verify function doesn't panic on empty body
         assert_eq!(result.status(), StatusCode::OK);
+    }
+
+    // ── Request header allowlist (audit T1-M15) ─────────────────────────
+
+    fn header_map(pairs: &[(&str, &str)]) -> HeaderMap {
+        let mut map = HeaderMap::new();
+        for (name, value) in pairs {
+            map.insert(
+                HeaderName::from_bytes(name.as_bytes()).unwrap(),
+                HeaderValue::from_str(value).unwrap(),
+            );
+        }
+        map
+    }
+
+    fn forwarded_names(pairs: &[(&str, &str)]) -> Vec<String> {
+        allowlisted_request_headers(&header_map(pairs))
+            .into_iter()
+            .map(|(name, _)| name.as_str().to_string())
+            .collect()
+    }
+
+    #[test]
+    fn allowlist_forwards_ordinary_preview_headers() {
+        let names = forwarded_names(&[
+            ("accept", "text/html"),
+            ("user-agent", "GHITA-preview"),
+            ("accept-language", "en-US"),
+            ("accept-encoding", "gzip"),
+            ("content-type", "application/json"),
+            ("origin", "http://127.0.0.1:5173"),
+            ("referer", "http://127.0.0.1:5173/page"),
+            ("range", "bytes=0-1023"),
+            ("if-none-match", "\"v1\""),
+            ("sec-fetch-mode", "navigate"),
+        ]);
+        for expected in [
+            "accept",
+            "user-agent",
+            "accept-language",
+            "accept-encoding",
+            "content-type",
+            "origin",
+            "referer",
+            "range",
+            "if-none-match",
+            "sec-fetch-mode",
+        ] {
+            assert!(
+                names.iter().any(|n| n == expected),
+                "{expected} must be forwarded, got {names:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn allowlist_blocks_credentials_and_custom_auth_headers() {
+        let names = forwarded_names(&[
+            ("authorization", "Bearer secret"),
+            ("proxy-authorization", "Basic secret"),
+            ("cookie", "session=secret"),
+            ("x-api-key", "secret"),
+            ("x-ghita-session-token", "secret"),
+            ("x-auth-token", "secret"),
+            ("x-custom-token", "secret"),
+            ("x-access-token", "secret"),
+            ("api-key", "secret"),
+            ("x-request-id", "not-a-preview-header"),
+        ]);
+        assert!(
+            names.is_empty(),
+            "no credential/custom header may be forwarded, got {names:?}"
+        );
+    }
+
+    #[test]
+    fn allowlist_blocks_hop_by_hop_and_framing_headers() {
+        let names = forwarded_names(&[
+            ("host", "127.0.0.1:5173"),
+            ("connection", "keep-alive"),
+            ("keep-alive", "timeout=5"),
+            ("transfer-encoding", "chunked"),
+            ("upgrade", "websocket"),
+            ("te", "trailers"),
+            ("trailer", "expires"),
+            ("proxy-connection", "keep-alive"),
+            ("content-length", "42"),
+        ]);
+        assert!(
+            names.is_empty(),
+            "hop-by-hop/framing headers must be dropped (reqwest recomputes host/content-length), got {names:?}"
+        );
+    }
+
+    #[test]
+    fn allowlist_preserves_values_and_duplicate_headers() {
+        let mut map = HeaderMap::new();
+        map.append("accept", HeaderValue::from_static("text/html"));
+        map.append("accept", HeaderValue::from_static("application/json"));
+        map.insert("x-api-key", HeaderValue::from_static("secret"));
+
+        let forwarded = allowlisted_request_headers(&map);
+        assert_eq!(forwarded.len(), 2, "both accept values must survive");
+        assert!(forwarded
+            .iter()
+            .all(|(name, _)| name.as_str() == "accept"));
     }
 
     // ── ProxyState ──────────────────────────────────────────────────────

@@ -34,6 +34,16 @@ export interface PolicyRule {
   priority?: number;
   
   reason?: string;
+
+  /**
+   * Severity reported when this rule wins a command-risk evaluation
+   * (see `command-rules.ts`). Optional and inert for tool policy
+   * evaluation: `PolicyEngine.evaluate` ignores it when picking the
+   * winner — it is only carried through onto the result.
+   */
+  riskLevel?: PolicyRiskLevel;
+  /** Remediation hint reported alongside {@link PolicyRule.riskLevel}. */
+  suggestion?: string;
 }
 
 export interface PolicyResult {
@@ -42,7 +52,24 @@ export interface PolicyResult {
   matchedRule: PolicyRule | null;
   reason: string;
   request: PolicyRequest;
+  
+  /**
+   * Severity of the matched rule when the winning rule declares one
+   * (see {@link PolicyRule.riskLevel}); undefined when no rule matched or
+   * the rule carries no severity. Purely carried metadata — it never
+   * influences which rule wins.
+   */
+  riskLevel?: PolicyRiskLevel;
+  /** Remediation hint of the matched rule, when declared. */
+  suggestion?: string;
 }
+
+/**
+ * Severity scale shared by governance decision rules. Ordered
+ * safe < low < warning < high < critical — the same scale the ai-engine
+ * `SecurityChecker` historically classified command risks on.
+ */
+export type PolicyRiskLevel = 'safe' | 'low' | 'warning' | 'high' | 'critical';
 
 export type OwaspAgenticRiskId =
   | 'AAI01-memory-poisoning'

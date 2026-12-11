@@ -11,6 +11,7 @@ use std::path::PathBuf;
 use super::file_system::CreateDirectoryOptions;
 use super::file_system::ExecutorFileSystem;
 use super::file_system::FileSystemSandboxContext;
+use super::file_system::ensure_real_path_within_cwd;
 use super::file_system::GetMetadataOptions;
 use super::file_system::ReadFileOptions;
 use super::file_system::RemoveOptions;
@@ -458,6 +459,7 @@ async fn apply_hunks_to_files(
                 try_write!(
                     write_file_with_missing_parent_retry(
                         fs,
+                        cwd,
                         &path_uri,
                         contents.clone().into_bytes(),
                         follow_symlinks,
@@ -545,6 +547,21 @@ async fn apply_hunks_to_files(
                     &mut delta.exact,
                 )
                 .await;
+                // Symlink escape guard cho đường ghi tại chỗ (Update không
+                // move): path đã qua containment lexical nhưng một symlink
+                // trong workspace có thể trỏ ra ngoài và follow_symlinks
+                // mặc định sẽ ghi xuyên qua nó. Chặn TRƯỚC derive/ghi; TOCTOU
+                // race còn lại xem ghi chú ở write_file_with_missing_parent_retry.
+                if follow_symlinks {
+                    let cwd_path = cwd.to_path_buf();
+                    let target_path = path_uri.to_path_buf();
+                    ensure_real_path_within_cwd(&cwd_path, &target_path).with_context(|| {
+                        format!(
+                            "refusing to write through symlink escaping workspace: {}",
+                            target_path.display()
+                        )
+                    })?;
+                }
                 let AppliedPatch {
                     original_contents,
                     new_contents,
@@ -557,7 +574,12 @@ async fn apply_hunks_to_files(
                 )
                 .await?;
                 if let Some(dest) = move_path {
-                    let dest_uri = cwd.join(&dest.to_string_lossy())?;
+                    // Move dest phải qua cùng kiểm tra lexical như source
+                    // path (join_descendant thay vì join thô): dest tuyệt đối
+                    // hoặc chứa `..` thoát khỏi cwd bị reject ngay tại đây,
+                    // trước mọi thao tác ghi/xóa — Err lan truyền bằng `?`
+                    // giống `resolve_path` ở đầu vòng lặp hunk.
+                    let dest_uri = cwd.join_descendant(&dest.to_string_lossy())?;
                     let overwritten_move_content = read_optional_file_text_for_delta(
                         &dest_uri,
                         fs,
@@ -569,6 +591,7 @@ async fn apply_hunks_to_files(
                     try_write!(
                         write_file_with_missing_parent_retry(
                             fs,
+                            cwd,
                             &dest_uri,
                             new_contents.clone().into_bytes(),
                             follow_symlinks,
@@ -631,6 +654,21 @@ async fn apply_hunks_to_files(
                     };
                     modified.push(affected_path);
                 } else {
+                    // Symlink escape guard cho đường ghi tại chỗ (Update
+                    // không move): path đã qua containment lexical nhưng
+                    // một symlink trong workspace có thể trỏ ra ngoài.
+                    // Đặt ngay trước write_file — derive ở trên chỉ đọc.
+                    // TOCTOU race còn lại xem write_file_with_missing_parent_retry.
+                    if follow_symlinks {
+                        let cwd_path = cwd.to_path_buf();
+                        let target_path = path_uri.to_path_buf();
+                        ensure_real_path_within_cwd(&cwd_path, &target_path).with_context(|| {
+                            format!(
+                                "refusing to write through symlink escaping workspace: {}",
+                                target_path.display()
+                            )
+                        })?;
+                    }
                     try_write!(
                         fs.write_file(
                             &path_uri,
@@ -740,11 +778,34 @@ async fn note_existing_path_delta_support(
 
 async fn write_file_with_missing_parent_retry(
     fs: &dyn ExecutorFileSystem,
+    cwd: &PathUri,
     path: &PathUri,
     contents: Vec<u8>,
     follow_symlinks: bool,
     sandbox: Option<&FileSystemSandboxContext>,
 ) -> anyhow::Result<()> {
+    // Symlink escape guard (đợt vá 2 — Trường 2): resolve symlink trên đĩa
+    // cho cả cwd lẫn path đích và chặn nếu path thật thoát khỏi workspace.
+    // `StdFs` tự nó không biết cwd nên điểm chặn phải ở đây — caller duy
+    // nhất biết workspace root. Guard này chạy TRƯỚC mọi lần ghi và (ở
+    // nhánh retry) TRƯỚC cả create_directory, để parent symlink thoát ra
+    // ngoài không bị "dọn đường" thành công.
+    //
+    // TOCTOU còn lại: giữa check này và std::fs::write vẫn còn race — đối
+    // thủ có quyền ghi workspace chạy song song có thể tráo symlink trong
+    // khoảng đó. Guard chặn kẻ tấn công tĩnh (patch độc hại / symlink
+    // setup sẵn), KHÔNG tuyên bố triệt để chống race. Muốn triệt để cần
+    // openat2/O_NOFOLLOW-style API mà std::fs không cung cấp.
+    if follow_symlinks {
+        let cwd_path = cwd.to_path_buf();
+        let target_path = path.to_path_buf();
+        ensure_real_path_within_cwd(&cwd_path, &target_path).with_context(|| {
+            format!(
+                "refusing to write through symlink escaping workspace: {}",
+                target_path.display()
+            )
+        })?;
+    }
     match fs
         .write_file(
             path,
@@ -788,6 +849,8 @@ async fn write_file_with_missing_parent_retry(
             })?;
             Ok(())
         }
+        // (Guard symlink escape đã chạy ở đầu hàm, trước cả lần ghi đầu
+        // lẫn create_directory của nhánh retry ở trên.)
         Err(err) => Err(err).with_context(|| {
             format!(
                 "Failed to write file {}",
@@ -814,4 +877,222 @@ pub fn print_summary(
         writeln!(out, "D {}", path.display())?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod containment_tests {
+    use super::super::file_system::StdFs;
+    use super::apply_hunks_to_files;
+    use super::parser::parse_patch;
+    use crate::upstream::path_uri::PathUri;
+    use std::path::PathBuf;
+
+    /// Runs `apply_hunks_to_files` on a throwaway current-thread runtime, the
+    /// same way the crate-level `apply()` wrapper drives it.
+    fn apply_ok(patch: &str, cwd: &PathUri) -> anyhow::Result<super::AffectedPaths> {
+        let hunks = parse_patch(patch).unwrap().hunks;
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let mut delta = super::AppliedPatchDelta::empty();
+        rt.block_on(apply_hunks_to_files(
+            &hunks,
+            super::ApplyPatchOptions::default(),
+            cwd,
+            &StdFs,
+            None,
+            &mut delta,
+        ))
+    }
+
+    #[test]
+    fn escaping_hunk_aborts_without_touching_filesystem() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = PathUri::from_host_native_path(dir.path()).unwrap();
+        let patch = "*** Begin Patch\n*** Add File: ../escape.txt\n+pwned\n*** End Patch\n";
+
+        let error = apply_ok(patch, &cwd).err().unwrap();
+        assert!(
+            error.to_string().contains("must resolve to a relative descendant"),
+            "unexpected error: {error}"
+        );
+        assert!(!dir.path().parent().unwrap().join("escape.txt").exists());
+    }
+
+    #[test]
+    fn valid_descendant_hunk_still_applies() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = PathUri::from_host_native_path(dir.path()).unwrap();
+        std::fs::write(dir.path().join("a.txt"), "hello\nold line\nworld\n").unwrap();
+        let patch = "*** Begin Patch\n*** Update File: a.txt\n@@\n hello\n-old line\n+new line\n world\n*** End Patch\n";
+
+        let affected = apply_ok(patch, &cwd).unwrap();
+        assert_eq!(affected.modified, vec![PathBuf::from("a.txt")]);
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("a.txt")).unwrap(),
+            "hello\nnew line\nworld\n"
+        );
+    }
+
+    // ---- Trường 2 (đợt vá 2): move dest containment + symlink escape ----
+
+    #[test]
+    fn move_dest_dotdot_escape_is_rejected_before_any_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = PathUri::from_host_native_path(dir.path()).unwrap();
+        std::fs::write(dir.path().join("old.txt"), "hello\nold line\nworld\n").unwrap();
+        let patch = "*** Begin Patch\n*** Update File: old.txt\n*** Move to: ../escape.txt\n@@\n hello\n-old line\n+new line\n world\n*** End Patch\n";
+
+        let error = apply_ok(patch, &cwd).err().unwrap();
+        assert!(
+            error.to_string().contains("must resolve to a relative descendant"),
+            "unexpected error: {error}"
+        );
+        assert!(!dir.path().parent().unwrap().join("escape.txt").exists());
+        // Hunk bị reject trước mọi ghi: file nguồn còn nguyên.
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("old.txt")).unwrap(),
+            "hello\nold line\nworld\n"
+        );
+    }
+
+    #[test]
+    fn move_dest_absolute_path_is_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let cwd = PathUri::from_host_native_path(dir.path()).unwrap();
+        std::fs::write(dir.path().join("old.txt"), "hello\nold line\nworld\n").unwrap();
+        let abs_dest = outside.path().join("escape.txt");
+        let patch = format!(
+            "*** Begin Patch\n*** Update File: old.txt\n*** Move to: {}\n@@\n hello\n-old line\n+new line\n world\n*** End Patch\n",
+            abs_dest.display()
+        );
+
+        let error = apply_ok(&patch, &cwd).err().unwrap();
+        assert!(
+            error.to_string().contains("must resolve to a relative descendant"),
+            "unexpected error: {error}"
+        );
+        assert!(!abs_dest.exists());
+        assert!(dir.path().join("old.txt").exists());
+    }
+
+    #[test]
+    fn move_dest_inside_workspace_still_applies() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = PathUri::from_host_native_path(dir.path()).unwrap();
+        std::fs::write(dir.path().join("old.txt"), "hello\nold line\nworld\n").unwrap();
+        let patch = "*** Begin Patch\n*** Update File: old.txt\n*** Move to: sub/new.txt\n@@\n hello\n-old line\n+new line\n world\n*** End Patch\n";
+
+        let affected = apply_ok(patch, &cwd).unwrap();
+        // A rename reports the DESTINATION in `modified` (see delta
+        // construction at the move branch) — assert that, not the source.
+        assert_eq!(affected.modified, vec![PathBuf::from("sub/new.txt")]);
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("sub/new.txt")).unwrap(),
+            "hello\nnew line\nworld\n"
+        );
+        assert!(!dir.path().join("old.txt").exists());
+    }
+
+    /// Tạo symlink; trả `None` khi nền tảng không cho (Windows không quyền
+    /// admin/developer-mode) — test skip thay vì fail giả.
+    fn try_symlink_dir(target: &std::path::Path, link: &std::path::Path) -> Option<()> {
+        #[cfg(windows)]
+        {
+            std::os::windows::fs::symlink_dir(target, link).ok()
+        }
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(target, link).ok()
+        }
+        #[cfg(not(any(windows, unix)))]
+        {
+            let _ = (target, link);
+            None
+        }
+    }
+
+    fn try_symlink_file(target: &std::path::Path, link: &std::path::Path) -> Option<()> {
+        #[cfg(windows)]
+        {
+            std::os::windows::fs::symlink_file(target, link).ok()
+        }
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(target, link).ok()
+        }
+        #[cfg(not(any(windows, unix)))]
+        {
+            let _ = (target, link);
+            None
+        }
+    }
+
+    #[test]
+    fn symlink_file_escaping_workspace_is_rejected_on_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let cwd = PathUri::from_host_native_path(dir.path()).unwrap();
+        let victim = outside.path().join("victim.txt");
+        std::fs::write(&victim, "hello\nold line\nworld\n").unwrap();
+        // File "trong" workspace thực chất là symlink trỏ ra ngoài; patch
+        // Update vào nó phải bị guard chặn trước khi ghi xuyên qua symlink.
+        if try_symlink_file(&victim, &dir.path().join("link.txt")).is_none() {
+            eprintln!("skip: cannot create symlink on this host without privileges");
+            return;
+        }
+        let patch = "*** Begin Patch\n*** Update File: link.txt\n@@\n hello\n-old line\n+new line\n world\n*** End Patch\n";
+
+        let error = apply_ok(patch, &cwd).err().unwrap();
+        assert!(
+            error.to_string().contains("symlink escaping workspace"),
+            "unexpected error: {error}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&victim).unwrap(),
+            "hello\nold line\nworld\n"
+        );
+    }
+
+    #[test]
+    fn internal_symlink_still_writable() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = PathUri::from_host_native_path(dir.path()).unwrap();
+        let real_file = dir.path().join("real.txt");
+        std::fs::write(&real_file, "hello\nold line\nworld\n").unwrap();
+        if try_symlink_file(&real_file, &dir.path().join("link.txt")).is_none() {
+            eprintln!("skip: cannot create symlink on this host without privileges");
+            return;
+        }
+        let patch = "*** Begin Patch\n*** Update File: link.txt\n@@\n hello\n-old line\n+new line\n world\n*** End Patch\n";
+
+        apply_ok(patch, &cwd).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&real_file).unwrap(),
+            "hello\nnew line\nworld\n"
+        );
+    }
+
+    #[test]
+    fn add_under_symlinked_parent_escaping_is_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let cwd = PathUri::from_host_native_path(dir.path()).unwrap();
+        // Parent dir trong workspace là symlink trỏ ra ngoài; file chưa tồn
+        // tại nhưng guard phải nhìn thấu parent symlink và reject, kể cả
+        // không tạo thư mục nào ngoài workspace.
+        if try_symlink_dir(outside.path(), &dir.path().join("escape-dir")).is_none() {
+            eprintln!("skip: cannot create symlink on this host without privileges");
+            return;
+        }
+        let patch = "*** Begin Patch\n*** Add File: escape-dir/new.txt\n+pwned\n*** End Patch\n";
+
+        let error = apply_ok(patch, &cwd).err().unwrap();
+        assert!(
+            error.to_string().contains("symlink escaping workspace"),
+            "unexpected error: {error}"
+        );
+        assert!(!outside.path().join("new.txt").exists());
+    }
 }

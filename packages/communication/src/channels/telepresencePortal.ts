@@ -34,6 +34,8 @@ export class TelepresencePortal {
   constructor(
     private readonly port: number = 8089,
     encryptionPassword?: string,
+    // Loopback by default; LAN exposure is an explicit opt-in.
+    private readonly host: string = '127.0.0.1',
   ) {
     // Require password from env or parameter - no hardcoded default
     const password = encryptionPassword || process.env.GHITA_TELEPRESENCE_KEY;
@@ -107,7 +109,9 @@ export class TelepresencePortal {
 
     return new Promise<void>((resolve, reject) => {
       if (!this.server) return reject(new Error('Server not initialized'));
-      this.server.listen(this.port, '0.0.0.0', () => {
+      // The telepresence portal streams the desktop: loopback by default,
+      // every-interface bind only when the caller explicitly opts in.
+      this.server.listen(this.port, this.host, () => {
         console.info(`[Telepresence] 🚀 WebSocket server listening on port ${this.port}`);
         resolve();
       });

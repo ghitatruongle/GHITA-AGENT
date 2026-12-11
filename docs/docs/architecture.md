@@ -7,7 +7,7 @@ sidebar_position: 1
 
 # Architecture
 
-Ghita Agent là monorepo pnpm workspace gồm **15+ packages** và **3 apps**.
+Ghita Agent là monorepo pnpm workspace gồm **21 packages** và **3 apps**.
 
 ## Sơ đồ tổng quan
 
@@ -41,8 +41,8 @@ Ghita Agent là monorepo pnpm workspace gồm **15+ packages** và **3 apps**.
 │  │  (RAG)   │  │  (WS)    │  │  (Sentry)│  │  (limit) │    │
 │  └──────────┘  └──────────┘  └──────────┘  └──────────┘    │
 │  ┌──────────┐  ┌──────────┐  ┌──────────┐  ┌──────────┐    │
-│  │ security │  │  browser │  │  computer│  │  relay   │    │
-│  │  (audit) │  │  -control│  │  -use    │  │  -server │    │
+│  │ security │  │  browser │  │  computer│  │  skills  │    │
+│  │  (audit) │  │  -control│  │  -use    │  │  (md)    │    │
 │  └──────────┘  └──────────┘  └──────────┘  └──────────┘    │
 └─────────────────────────────────────────────────────────────┘
 ```
@@ -64,7 +64,6 @@ graph TD
   monitoring[monitoring]
   quotas[quotas]
   security[security]
-  relay-server[relay-server]
 
   ai-engine --> shared
   memory --> shared
@@ -83,8 +82,6 @@ graph TD
   monitoring --> shared
   quotas --> shared
   security --> shared
-  relay-server --> communication
-  relay-server --> agents
 ```
 
 ## Data flow

@@ -204,12 +204,34 @@ describe('DSOOrchestrator', () => {
         expect.objectContaining({
           HostConfig: expect.objectContaining({
             Binds: expect.arrayContaining([
-              '/tmp/pgdata:/var/lib/postgresql/data',
+              // Mounts default to read-only: a sandbox that never asked for
+              // writes must not be able to modify the host directory.
+              '/tmp/pgdata:/var/lib/postgresql/data:ro',
               '/tmp/config:/etc/postgres:ro',
             ]),
           }),
         }),
       );
+    });
+
+    it('refuses a mount of a protected host path', async () => {
+      await expect(
+        dso.spawnContainer({
+          image: 'postgres:16',
+          name: 'db',
+          volumes: [{ hostPath: '/', containerPath: '/host' }],
+        }),
+      ).rejects.toThrow(/protected host path|filesystem root/i);
+    });
+
+    it('refuses a mount with path traversal', async () => {
+      await expect(
+        dso.spawnContainer({
+          image: 'postgres:16',
+          name: 'db',
+          volumes: [{ hostPath: '/tmp/../../etc', containerPath: '/host' }],
+        }),
+      ).rejects.toThrow(/traversal/i);
     });
 
     it('nên cấu hình port bindings đúng', async () => {
@@ -228,8 +250,9 @@ describe('DSOOrchestrator', () => {
         expect.objectContaining({
           HostConfig: expect.objectContaining({
             PortBindings: expect.objectContaining({
-              '80/tcp': [{ HostIp: '0.0.0.0', HostPort: '8080' }],
-              '443/tcp': [{ HostIp: '0.0.0.0', HostPort: '' }],
+              // Sandbox ports bind to loopback only — never the LAN.
+              '80/tcp': [{ HostIp: '127.0.0.1', HostPort: '8080' }],
+              '443/tcp': [{ HostIp: '127.0.0.1', HostPort: '' }],
             }),
           }),
         }),

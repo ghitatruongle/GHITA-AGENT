@@ -24,6 +24,27 @@
 
 import { createHash, randomBytes } from 'node:crypto';
 
+import { loadNative } from '@ghita/native-bridge';
+
+interface SecscanNative {
+  mintHashcashCounter(prefix: string, neededNibbles: number, maxAttempts?: number): number | null;
+}
+
+let secscanMint: SecscanNative | null | undefined;
+
+/** Probe (once) whether the secscan addon exposes the native mint loop. */
+function getNativeMint(): SecscanNative | null {
+  if (secscanMint !== undefined) return secscanMint;
+  try {
+    const bridge = loadNative<SecscanNative>('secscan', undefined as unknown as SecscanNative);
+    secscanMint =
+      bridge.native && typeof bridge.impl?.mintHashcashCounter === 'function' ? bridge.impl : null;
+  } catch {
+    secscanMint = null;
+  }
+  return secscanMint;
+}
+
 export const DEFAULT_HASHCASH_BITS = 20;
 export const MAX_HASHCASH_BITS = 64;
 export const DEFAULT_HASHCASH_TTL_MS = 5 * 60 * 1000;
@@ -143,6 +164,31 @@ export function mintHashcash(
   const prefix = `${HASHCASH_VERSION}:${bits}:${ts}:${resource}::${rand}:`;
   const neededNibbles = Math.ceil(bits / 4);
 
+  // Native mint (crates/secscan) when the addon is present. Semantics are
+  // identical to the JS loop below; any doubt falls back to JS.
+  try {
+    const counter = getNativeMint()?.mintHashcashCounter(prefix, neededNibbles, maxAttempts);
+    if (counter !== null && counter !== undefined) {
+      // Verify before trusting the native answer: a stale/mismatched addon
+      // must never make us emit a stamp `checkHashcash` would reject.
+      if (hashcashLeadingZeroNibbles(sha3Hex(`${prefix}${counter}`)) >= neededNibbles) {
+        return {
+          version: HASHCASH_VERSION,
+          bits,
+          timestamp: ts,
+          resource,
+          ext: '',
+          rand,
+          counter: String(counter),
+          stamp: `${prefix}${counter}`,
+        };
+      }
+      secscanMint = null; // native disagrees with JS — disable for this process
+    }
+  } catch {
+    secscanMint = null; // native threw — fall through to the JS loop
+  }
+
   for (let counter = 0; counter < maxAttempts; counter++) {
     if (hashcashLeadingZeroNibbles(sha3Hex(`${prefix}${counter}`)) >= neededNibbles) {
       return {
@@ -155,6 +201,54 @@ export function mintHashcash(
         counter: String(counter),
         stamp: `${prefix}${counter}`,
       };
+    }
+  }
+  return null;
+}
+
+/**
+ * Async mint that yields to the event loop every `yieldEvery` attempts.
+ *
+ * `mintHashcash` is a tight synchronous loop — at the default 2^24 attempt
+ * budget it can block the thread for a long time, freezing the UI or the
+ * sidecar's socket loop. This variant keeps the exact same stamp format and
+ * verification contract; it only interleaves `setImmediate` so timers, IPC and
+ * the renderer stay responsive while the work proves the difficulty.
+ */
+export async function mintHashcashAsync(
+  resource: string,
+  options: MintHashcashOptions & { yieldEvery?: number } = {},
+): Promise<HashcashStampInfo | null> {
+  if (typeof resource !== 'string' || resource.length === 0 || resource.includes(':')) {
+    throw new Error('hashcash resource must be non-empty and must not contain ":"');
+  }
+  const bits = options.bits ?? DEFAULT_HASHCASH_BITS;
+  validateBits(bits);
+  const ts = formatUtcTimestamp(options.now ?? new Date());
+  const rand = options.rand ?? randomSalt();
+  if (!/^[A-Za-z0-9]{16}$/.test(rand)) {
+    throw new Error('hashcash rand must be 16 alphanumeric characters');
+  }
+  const maxAttempts = options.maxAttempts ?? 2 ** 24;
+  const yieldEvery = Math.max(1, options.yieldEvery ?? 4096);
+  const prefix = `${HASHCASH_VERSION}:${bits}:${ts}:${resource}::${rand}:`;
+  const neededNibbles = Math.ceil(bits / 4);
+
+  for (let counter = 0; counter < maxAttempts; counter++) {
+    if (hashcashLeadingZeroNibbles(sha3Hex(`${prefix}${counter}`)) >= neededNibbles) {
+      return {
+        version: HASHCASH_VERSION,
+        bits,
+        timestamp: ts,
+        resource,
+        ext: '',
+        rand,
+        counter: String(counter),
+        stamp: `${prefix}${counter}`,
+      };
+    }
+    if (counter % yieldEvery === 0) {
+      await new Promise<void>((resolve) => setImmediate(resolve));
     }
   }
   return null;

@@ -87,6 +87,10 @@ export class PolicyEngine {
       matchedRule: winner,
       reason: winner.reason ?? `Matched rule ${winner.id} (${winner.effect}).`,
       request,
+      // Carry severity metadata through untouched — it plays no part in
+      // winner selection above (priority/deny-beats-allow only).
+      ...(winner.riskLevel !== undefined ? { riskLevel: winner.riskLevel } : {}),
+      ...(winner.suggestion !== undefined ? { suggestion: winner.suggestion } : {}),
     };
   }
 

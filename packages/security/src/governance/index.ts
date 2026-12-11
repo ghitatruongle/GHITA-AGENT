@@ -3,6 +3,13 @@
 export { PolicyEngine, PolicyViolationError } from './policy-engine.js';
 export type { PolicyEngineOptions } from './policy-engine.js';
 export { DEFAULT_POLICY_RULES } from './default-rules.js';
+export {
+  COMMAND_RISK_RULES,
+  evaluateCommandRisk,
+  checkCommandRisk,
+  checkCommandsRisk,
+} from './command-rules.js';
+export type { CommandRiskLevel, CommandRiskResult } from './command-rules.js';
 export { checkOwaspAgentic } from './owasp-agentic.js';
 export type { OwaspCheckOptions } from './owasp-agentic.js';
 
@@ -25,6 +32,7 @@ export type {
   PolicyRequest,
   PolicyRule,
   PolicyResult,
+  PolicyRiskLevel,
   OwaspAgenticRiskId,
   GovernanceFinding,
   AgentActionContext,

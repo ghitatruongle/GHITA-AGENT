@@ -68,4 +68,4 @@ export {
 } from './chat-chunk-batcher.js';
 export type { ChatChunkBatcherOptions } from './chat-chunk-batcher.js';
 
-export const COMMUNICATION_VERSION = '0.0.2-alpha';
+export const COMMUNICATION_VERSION = '0.0.2-beta';

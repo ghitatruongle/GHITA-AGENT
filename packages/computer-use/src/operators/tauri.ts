@@ -46,20 +46,39 @@ import { undoDpiScale } from './utils.js';
  * dependency of this package. At runtime inside Tauri, the module is provided
  * by the WebView bridge.
  */
+type TauriInvokeFn = (cmd: string, args?: unknown) => Promise<unknown>;
+
+/**
+ * Resolve Tauri's invoke from whichever global the current config exposes.
+ * `withGlobalTauri: false` (apps/desktop/src-tauri/tauri.conf.json) means
+ * `window.__TAURI__` is never injected — only `__TAURI_INTERNALS__` exists,
+ * which is the same discriminator MobileScreen.tsx uses. The legacy
+ * `__TAURI__` global (including its v2 `core.invoke`) is still honoured so
+ * older host configs keep working. Reading the raw internals invoke means
+ * argument keys are NOT camelCase→snake_case converted by @tauri-apps/api;
+ * callers below therefore use the Rust-side snake_case names directly.
+ */
+function getTauriInvoke(): TauriInvokeFn | undefined {
+  const w = globalThis as unknown as {
+    __TAURI_INTERNALS__?: { invoke?: unknown };
+    __TAURI__?: { invoke?: unknown; core?: { invoke?: unknown } };
+  };
+  const candidate =
+    w.__TAURI_INTERNALS__?.invoke ?? w.__TAURI__?.invoke ?? w.__TAURI__?.core?.invoke;
+  return typeof candidate === 'function' ? (candidate as TauriInvokeFn) : undefined;
+}
+
 async function invoke<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
   // Access Tauri's IPC through the window global to avoid a hard dependency
-  // on @tauri-apps/api. This works because Tauri injects __TAURI__ into the
-  // WebView at startup.
-  const tauri = (
-    globalThis as unknown as { __TAURI__?: { invoke: (...args: unknown[]) => Promise<unknown> } }
-  ).__TAURI__;
-  if (!tauri?.invoke) {
+  // on @tauri-apps/api.
+  const tauriInvoke = getTauriInvoke();
+  if (!tauriInvoke) {
     throw new Error(
-      `Tauri invoke('${cmd}') failed: __TAURI__ global not found. ` +
+      `Tauri invoke('${cmd}') failed: Tauri runtime not found (__TAURI_INTERNALS__/__TAURI__ global missing). ` +
         `Ensure the app is running inside the Tauri WebView.`,
     );
   }
-  return tauri.invoke(cmd, args) as Promise<T>;
+  return tauriInvoke(cmd, args) as Promise<T>;
 }
 
 /**
@@ -68,10 +87,7 @@ async function invoke<T>(cmd: string, args?: Record<string, unknown>): Promise<T
  */
 export async function isTauriAvailable(): Promise<boolean> {
   try {
-    if (
-      typeof window === 'undefined' ||
-      !(window as unknown as { __TAURI__?: unknown }).__TAURI__
-    ) {
+    if (!getTauriInvoke()) {
       return false;
     }
     const health = await invoke<{ ready: boolean }>('computer_health_check');
@@ -138,7 +154,9 @@ export class TauriOperator implements Operator {
 
     const args: Record<string, unknown> = {};
     if (context?.maxEdge != null) {
-      args.maxEdge = context.maxEdge;
+      // Rust parameter is `max_edge`; raw-internals invoke does not convert
+      // camelCase keys, so send the snake_case name the command declares.
+      args.max_edge = context.maxEdge;
     }
 
     const raw = await invoke<ScreenCapture & { scale_factor?: number }>(
@@ -156,6 +174,9 @@ export class TauriOperator implements Operator {
 
   async moveMouse(point: Point): Promise<void> {
     if (this.disposed) throw new Error('TauriOperator is disposed');
+    if (!Number.isFinite(point?.x) || !Number.isFinite(point?.y)) {
+      throw new Error('moveMouse requires finite x/y coordinates');
+    }
     await invoke<void>('computer_move_mouse', {
       x: Math.round(point.x),
       y: Math.round(point.y),
@@ -164,6 +185,9 @@ export class TauriOperator implements Operator {
 
   async click(point?: Point, button?: MouseButton): Promise<void> {
     if (this.disposed) throw new Error('TauriOperator is disposed');
+    if (point && (!Number.isFinite(point.x) || !Number.isFinite(point.y))) {
+      throw new Error('click requires finite x/y coordinates');
+    }
     const args: Record<string, unknown> = {};
     if (point) {
       args.point = { x: Math.round(point.x), y: Math.round(point.y) };

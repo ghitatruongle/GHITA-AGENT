@@ -27,6 +27,11 @@ export interface UnifiedRouterOptions {
   budgetConfigPath?: string;
 }
 
+/** Min successful samples per provider before latency may break a tie in
+ * the unranked (last-resort) branch of resolveProvider. Below this,
+ * behavior is exactly the pre-existing heuristic. */
+const LATENCY_TIE_BREAK_MIN_SAMPLES = 3;
+
 export interface LatencyMetric {
   provider: AIProviderType;
   model: string;
@@ -410,7 +415,7 @@ export class UnifiedRouter implements AIProvider {
 
     if (!resolvedType) {
       const all = this.registry.getAll();
-      const first = all[0];
+      const first = this.pickFastestByLatency(all) ?? all[0];
       if (first) return first;
       throw new Error('UnifiedRouter has no active providers registered.');
     }
@@ -418,6 +423,39 @@ export class UnifiedRouter implements AIProvider {
     const provider = this.registry.get(resolvedType);
     if (!provider) throw new Error(`Provider ${resolvedType} not found in registry.`);
     return provider;
+  }
+
+  /**
+   * Last-resort tie-break for the unranked branch ONLY (no model pin,
+   * no agentRole pin, defaultProvider unregistered, no fallbackOrder
+   * hit): pick the lowest mean successful latency among candidates that
+   * ALL have >= LATENCY_TIE_BREAK_MIN_SAMPLES successful samples.
+   * Returns null (→ caller keeps registry insertion order, i.e. the old
+   * behavior verbatim) when the pool is <2, any candidate is under the
+   * sample threshold, or any mean is not finite/negative.
+   */
+  private pickFastestByLatency(candidates: AIProvider[]): AIProvider | null {
+    if (candidates.length < 2) return null;
+    let best: AIProvider | null = null;
+    let bestMean = Number.POSITIVE_INFINITY;
+    for (const candidate of candidates) {
+      let sum = 0;
+      let count = 0;
+      for (const m of this.latencyHistory) {
+        if (m.provider === candidate.type && m.success) {
+          sum += m.durationMs;
+          count++;
+        }
+      }
+      if (count < LATENCY_TIE_BREAK_MIN_SAMPLES) return null;
+      const mean = sum / count;
+      if (!Number.isFinite(mean) || mean < 0) return null;
+      if (mean < bestMean) {
+        bestMean = mean;
+        best = candidate;
+      }
+    }
+    return best;
   }
 
   private getPrimaryProvider(): AIProvider {

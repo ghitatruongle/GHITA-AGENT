@@ -140,7 +140,15 @@ export function splitMarkdown(text: string, options: ChunkingOptions = {}): stri
   return parts.filter((p) => p.trim().length > 0);
 }
 
-/** Split code by lines with context windows. */
+/**
+ * Split code by lines with context windows.
+ *
+ * NOTE (T1 sec-mem audit): the Rust `split_code_native` is boundary-based
+ * (function/class declarations flush chunks; hard size flush at
+ * `max_chunk_size`), NOT line-window parity with this JS function — wiring
+ * it here unconditionally would change chunkDocument('code') output.
+ * Left JS-only by design; bridge type kept for a future opt-in.
+ */
 export function splitCode(text: string, options: ChunkingOptions = {}): string[] {
   const chunkSize = options.chunkSize ?? 300;
   if (chunkSize <= 0) return [];

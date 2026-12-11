@@ -49,7 +49,7 @@ export class GoogleProvider extends BaseProvider {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(body),
-        signal: options?.signal,
+        signal: this.getFetchSignal(options),
       },
     );
 
@@ -113,7 +113,7 @@ export class GoogleProvider extends BaseProvider {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(body),
-        signal: options?.signal,
+        signal: this.getFetchSignal(options),
       },
     );
 
@@ -250,6 +250,7 @@ export class GoogleProvider extends BaseProvider {
             parts: [{ text }],
           },
         }),
+        signal: this.getFetchSignal(options as { signal?: AbortSignal } | undefined),
       },
     );
 
@@ -286,6 +287,7 @@ export class GoogleProvider extends BaseProvider {
             },
           })),
         }),
+        signal: this.getFetchSignal(options as { signal?: AbortSignal } | undefined),
       },
     );
 

@@ -6,7 +6,7 @@ sidebar_position: 4
 
 # Tổng quan packages
 
-GHITA là một monorepo gồm 13+ packages trong `packages/`. Mỗi package có trách nhiệm riêng, phụ thuộc vào `@ghita/shared` cho types chung.
+GHITA là một monorepo gồm 21 packages trong `packages/`. Mỗi package có trách nhiệm riêng, phụ thuộc vào `@ghita/shared` cho types chung.
 
 ## Core packages
 
@@ -128,10 +128,6 @@ Rate limiting & quota management. ([Xem chi tiết →](./packages-quotas))
 - Per-user (free/pro/team/enterprise) tiers
 - Overage billing hooks
 - Usage dashboard
-
-### `@ghita/relay-server`
-
-Tauri-side HTTP relay server — mount channels, expose internal APIs.
 
 ### `@ghita/shared`
 

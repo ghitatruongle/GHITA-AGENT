@@ -4,13 +4,14 @@
 // uses git clone --depth 1.
 
 import { spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, readdirSync, cpSync, statSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, cpSync, lstatSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { tmpdir } from 'node:os';
 import { randomUUID } from 'node:crypto';
 import { loadClaudePluginFromDir } from './claude-plugin.js';
 import type { PluginManifest } from '../types.js';
 import type { LockfileManager } from '../lockfile.js';
+import { evaluateTrust, type TrustPolicy } from './trust.js';
 
 export interface PluginSpec {
   repo: string;
@@ -40,15 +41,50 @@ export function parsePluginSpec(input: string): PluginSpec {
   return { repo: trimmed, ref: 'main' };
 }
 
+/** A git ref must not look like a flag or contain shell/path metacharacters. */
+function assertSafeRef(ref: string): void {
+  if (!/^[A-Za-z0-9._\/-]+$/.test(ref) || ref.startsWith('-') || ref.includes('..')) {
+    throw new Error(`Unsafe git ref: ${ref}`);
+  }
+}
+
+/** Owner/repo slugs only — this is what stops `--upload-pack=…` injection. */
+function assertSafeRepoSlug(repo: string): void {
+  // Accepts `owner/repo` or `@scope/name/repo` style, nothing else.
+  if (!/^@?[A-Za-z0-9_.-]+(\/[A-Za-z0-9_.-]+)+$/.test(repo)) {
+    throw new Error(`Unsafe repository spec: ${repo}`);
+  }
+  if (repo.startsWith('-') || repo.includes('..')) {
+    throw new Error(`Unsafe repository spec: ${repo}`);
+  }
+}
+
 /** Default fetcher: shallow git clone of the repo at the given ref. */
 export const gitCloneFetcher: PluginFetcher = async (spec, dest) => {
-  const url =
-    spec.repo.includes('://') || spec.repo.includes('github.com')
-      ? spec.repo
-      : `https://github.com/${spec.repo}.git`;
-  const res = spawnSync('git', ['clone', '--depth', '1', '--branch', spec.ref, url, dest], {
-    stdio: 'pipe',
-  });
+  assertSafeRef(spec.ref);
+  // Arguments are passed as an array (never a shell string), but a ref or repo
+  // that starts with `-` would still be parsed by git as an option, so both are
+  // validated above before we get here.
+  const isUrl = spec.repo.includes('://') || spec.repo.includes('github.com');
+  if (isUrl) {
+    let parsed: URL;
+    try {
+      parsed = new URL(spec.repo);
+    } catch {
+      throw new Error(`Unsafe repository URL: ${spec.repo}`);
+    }
+    if (!['https:', 'git+https:'].includes(parsed.protocol)) {
+      throw new Error(`Only https git URLs are allowed (got ${parsed.protocol}).`);
+    }
+  } else {
+    assertSafeRepoSlug(spec.repo);
+  }
+  const url = isUrl ? spec.repo : `https://github.com/${spec.repo}.git`;
+  const res = spawnSync(
+    'git',
+    ['clone', '--depth', '1', '--branch', spec.ref, '--', url, dest],
+    { stdio: 'pipe' },
+  );
   if (res.status !== 0) {
     throw new Error(`git clone failed: ${res.stderr?.toString() || 'unknown error'}`);
   }
@@ -63,7 +99,14 @@ export function copyPluginFiles(sourceDir: string, destDir: string): string[] {
       if (name === '.git' || name === 'node_modules') continue;
       const full = join(base, name);
       const target = join(destDir, rel, name);
-      if (statIsDir(full)) {
+      // A cloned repo can contain symlinks that point outside the tree
+      // (`../../../../.ssh/id_rsa`). Following them would copy the user's
+      // private files into a plugin directory, so links are refused outright.
+      const stats = lstatSync(full);
+      if (stats.isSymbolicLink()) {
+        throw new Error(`Plugin contains a symbolic link, which is not allowed: ${join(rel, name)}`);
+      }
+      if (stats.isDirectory()) {
         mkdirSync(target, { recursive: true });
         walk(full, join(rel, name));
       } else {
@@ -76,14 +119,6 @@ export function copyPluginFiles(sourceDir: string, destDir: string): string[] {
   return copied;
 }
 
-function statIsDir(path: string): boolean {
-  try {
-    return statSync(path).isDirectory();
-  } catch {
-    return false;
-  }
-}
-
 export interface InstallerOptions {
   /** Where installed plugins live (e.g. ~/.ghita/plugins). */
   installDir: string;
@@ -91,6 +126,54 @@ export interface InstallerOptions {
   lockfile?: LockfileManager;
   /** Injectable fetcher (default: gitCloneFetcher). */
   fetcher?: PluginFetcher;
+  /**
+   * Trust policy enforced before any file is copied. When set to
+   * `trusted`/`verified`, the install must carry a signature that
+   * `verifySignature` accepts — fail-closed, no signature means refuse.
+   */
+  trustPolicy?: TrustPolicy;
+  /** Signature carried by the plugin manifest/catalog entry, if any. */
+  signature?: string;
+  /** Verifier injected by the caller (e.g. ed25519 against a pinned key). */
+  verifySignature?: (payload: { pluginId: string; repo: string; ref: string; signature: string }) => boolean;
+}
+
+/**
+ * Trust gate (fail-closed) run BEFORE copying anything into installDir:
+ * a trusted/verified policy requires a present, accepted signature.
+ * Shared by `install()` and `installFromLocalDir()` so the local path
+ * cannot bypass the gate the remote path enforces.
+ */
+function assertTrustedPlugin(
+  options: InstallerOptions,
+  manifestId: string,
+  repo: string,
+  ref: string,
+): void {
+  const policy = options.trustPolicy;
+  if (!policy) return;
+  const signature = options.signature;
+  const wantsVerified = policy.level === 'trusted' || policy.level === 'verified';
+  if (wantsVerified) {
+    if (!signature || !options.verifySignature) {
+      throw new Error(
+        `Refusing to install ${manifestId}: policy requires a verified signature but none was provided/accepted.`,
+      );
+    }
+    const accepted = options.verifySignature({
+      pluginId: manifestId,
+      repo,
+      ref,
+      signature,
+    });
+    if (!accepted) {
+      throw new Error(`Refusing to install ${manifestId}: signature verification failed.`);
+    }
+  }
+  const trust = evaluateTrust(policy, { publisherId: repo, signature });
+  if (trust.level === 'quarantined') {
+    throw new Error(`Refusing to install ${manifestId}: ${trust.reason}`);
+  }
 }
 
 export class PluginInstaller {
@@ -118,6 +201,9 @@ export class PluginInstaller {
       if (!manifest) {
         return { manifest: undefined as unknown as PluginManifest, sourceDir: temp, warnings };
       }
+
+      // Trust gate (fail-closed) BEFORE copying anything into installDir.
+      assertTrustedPlugin(this.options, manifest.id, spec.repo, spec.ref);
 
       const dest = join(resolve(this.options.installDir), manifest.id);
       copyPluginFiles(temp, dest);
@@ -147,6 +233,9 @@ export async function installFromLocalDir(
   if (!manifest) {
     return { manifest: undefined as unknown as PluginManifest, sourceDir, warnings };
   }
+  // Same fail-closed trust gate as the remote path: a trusted/verified
+  // policy must not be bypassable by installing from a local directory.
+  assertTrustedPlugin(options, manifest.id, 'local', 'main');
   const dest = join(resolve(options.installDir), manifest.id);
   copyPluginFiles(sourceDir, dest);
   let lockEntry: unknown;

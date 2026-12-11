@@ -34,7 +34,7 @@ export {
 } from './scanner/headlessSearch.js';
 export { UITarsBoundingBoxDetector, type UITarget } from './uitars/bounding-box-detector.js';
 
-export const COMPUTER_USE_VERSION = '0.0.2-alpha';
+export const COMPUTER_USE_VERSION = '0.0.2-beta';
 
 export interface Point {
   x: number;

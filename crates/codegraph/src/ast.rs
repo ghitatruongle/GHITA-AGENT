@@ -124,7 +124,7 @@ pub fn lang_from_path(path: &str) -> Option<Lang> {
     match Path::new(path).extension().and_then(|e| e.to_str()) {
         Some("ts") => Some(Lang::Ts),
         Some("tsx") => Some(Lang::Tsx),
-        Some("js") | Some("mjs") | Some("cjs") => Some(Lang::Js),
+        Some("js") | Some("mjs") | Some("cjs") | Some("jsx") => Some(Lang::Js),
         Some("py") => Some(Lang::Py),
         _ => None,
     }

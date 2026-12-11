@@ -22,6 +22,94 @@ function resolveWorkspacePath(defaultCwd: string, requestedPath: string): string
   throw new Error(`Path is outside the workspace: ${requestedPath}`);
 }
 
+/**
+ * Split a command string into argv honoring single/double quotes, like the
+ * tokenizer in commands/registry.ts (private there, so it cannot be reused
+ * directly). Returns null when quoting is unbalanced or the string is empty.
+ *
+ * Limitation vs a real shell: inside double quotes, `\x` escapes only `"` and
+ * `\`; other backslash sequences are kept verbatim (Windows paths survive).
+ * Outside quotes a backslash is a literal character.
+ */
+function splitCommandArgv(command: string): string[] | null {
+  const tokens: string[] = [];
+  let current = '';
+  let hasCurrent = false;
+  let quoteChar: '"' | "'" | null = null;
+
+  for (let i = 0; i < command.length; i++) {
+    const ch = command[i]!;
+    if (quoteChar === "'") {
+      if (ch === "'") quoteChar = null;
+      else current += ch;
+      continue;
+    }
+    if (quoteChar === '"') {
+      if (ch === '"') {
+        quoteChar = null;
+      } else if (ch === '\\' && (command[i + 1] === '"' || command[i + 1] === '\\')) {
+        current += command[++i];
+      } else {
+        current += ch;
+      }
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quoteChar = ch;
+      hasCurrent = true;
+    } else if (/\s/.test(ch)) {
+      if (hasCurrent) {
+        tokens.push(current);
+        current = '';
+        hasCurrent = false;
+      }
+    } else {
+      current += ch;
+      hasCurrent = true;
+    }
+  }
+
+  if (quoteChar !== null) return null;
+  if (hasCurrent) tokens.push(current);
+  return tokens.length > 0 ? tokens : null;
+}
+
+/**
+ * True when a shell operator appears OUTSIDE quotes: `|`, `>`, `<`, `&`, `;`,
+ * backtick, `$()`/`$(` and newline. Such commands genuinely need a shell
+ * (pipe/redirect/chain/substitution) and are kept on the shell:true path.
+ */
+function hasUnquotedShellOperator(command: string): boolean {
+  let quoteChar: '"' | "'" | null = null;
+  for (let i = 0; i < command.length; i++) {
+    const ch = command[i]!;
+    if (quoteChar === "'") {
+      if (ch === "'") quoteChar = null;
+      continue;
+    }
+    if (quoteChar === '"') {
+      if (ch === '\\' && (command[i + 1] === '"' || command[i + 1] === '\\')) {
+        i++; // `\"` and `\\` stay inside the quoted string
+      } else if (ch === '"') {
+        quoteChar = null;
+      } else if (ch === '`' || (ch === '$' && command[i + 1] === '(')) {
+        return true; // substitution still happens inside "..." in real shells
+      }
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quoteChar = ch;
+    } else if (ch === '`' || ch === '\n' || ch === '\r') {
+      return true;
+    } else if ('|><&;'.includes(ch)) {
+      return true;
+    } else if (ch === '$' && command[i + 1] === '(') {
+      return true;
+    }
+  }
+  return false;
+}
+
 function runProcess(
   command: string,
   options: {
@@ -43,13 +131,57 @@ function runProcess(
     });
   }
 
+  // No shell operators outside quotes → spawn argv directly so metacharacters
+  // inside arguments are never interpreted by a shell. Commands that rely on
+  // real shell features keep the legacy shell:true path.
+  const argv = splitCommandArgv(command);
+  if (argv !== null && !hasUnquotedShellOperator(command)) {
+    const [program, ...args] = argv;
+    return runProcessArgv(program!, args, options);
+  }
+
   return new Promise((resolveProcess) => {
-    const child = spawn(command, {
-      cwd: options.cwd,
-      shell: true,
-      windowsHide: true,
-      stdio: ['ignore', 'pipe', 'pipe'],
-    });
+    // Windows note (verify đợt vá 3, reproduced on Node 24 / win32):
+    // `spawn(command, {shell:true})` with a STRING command joins/quotes it
+    // for cmd.exe, where a bare `;` outside quotes is NOT a command
+    // separator — only the first segment runs and the rest is swallowed
+    // as arguments to it. Passing ['/d','/s','/c', command] does NOT fix
+    // it either: Node's Windows argv quoting wraps the whole string in
+    // double quotes and cmd.exe then treats it as one quoted program name
+    // (silent exit 0, no output). The form that actually runs a chain on
+    // win32 is cmd.exe with the command as ONE argument after /c WITHOUT
+    // /s and WITHOUT extra quoting layers — `spawn('cmd.exe', ['/c', cmd])`
+    // still goes through libuv's quoting, so the reliable route is to
+    // hand cmd.exe the command via its /c string exactly once:
+    //   spawn('cmd.exe', ['/c', cmd])  — verified: runs `echo A & echo B`.
+    // Semicolon chains remain a POSIX-ism: cmd.exe does not treat `;` as a
+    // separator at all (it is an argument character there), so a `;`-joined
+    // command on win32 executes only its first segment — identical to the
+    // legacy shell:true behaviour before this patch. We therefore keep the
+    // legacy spawn for win32 and only use the explicit interpreter form on
+    // POSIX (where /bin/sh -c parses the full string, ; included).
+    const needsShell =
+      hasUnquotedShellOperator(command) || splitCommandArgv(command) === null;
+    const child =
+      platform === 'win32'
+        ? spawn(command, {
+            cwd: options.cwd,
+            shell: true,
+            windowsHide: true,
+            stdio: ['ignore', 'pipe', 'pipe'],
+          })
+        : needsShell
+          ? spawn('/bin/sh', ['-c', command], {
+              cwd: options.cwd,
+              windowsHide: true,
+              stdio: ['ignore', 'pipe', 'pipe'],
+            })
+          : spawn(command, {
+              cwd: options.cwd,
+              shell: true,
+              windowsHide: true,
+              stdio: ['ignore', 'pipe', 'pipe'],
+            });
     monitorChildProcess(child, options, startedAt, resolveProcess);
   });
 }

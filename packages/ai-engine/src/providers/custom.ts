@@ -36,14 +36,7 @@ export class CustomProvider extends BaseProvider {
       headers['Authorization'] = `Bearer ${apiKey}`;
     }
 
-    let signal = options?.signal;
-    if (
-      !signal &&
-      typeof AbortSignal !== 'undefined' &&
-      typeof AbortSignal.timeout === 'function'
-    ) {
-      signal = AbortSignal.timeout(60000);
-    }
+    const signal = this.getFetchSignal(options);
 
     const response = await fetch(`${baseUrl}/chat/completions`, {
       method: 'POST',
@@ -121,14 +114,7 @@ export class CustomProvider extends BaseProvider {
       headers['Authorization'] = `Bearer ${apiKey}`;
     }
 
-    let signal = options?.signal;
-    if (
-      !signal &&
-      typeof AbortSignal !== 'undefined' &&
-      typeof AbortSignal.timeout === 'function'
-    ) {
-      signal = AbortSignal.timeout(60000);
-    }
+    const signal = this.getFetchSignal(options);
 
     const response = await fetch(`${baseUrl}/chat/completions`, {
       method: 'POST',

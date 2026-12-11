@@ -54,7 +54,9 @@ export class OllamaProvider extends BaseProvider {
 
   async listModels(): Promise<string[]> {
     try {
-      const response = await fetch(`${this.getOllamaUrl()}/api/tags`);
+      const response = await fetch(`${this.getOllamaUrl()}/api/tags`, {
+        signal: AbortSignal.timeout(3000),
+      });
       if (!response.ok) return [];
       const data = (await response.json()) as { models: Array<{ name: string }> };
       return data.models.map((m) => m.name);
@@ -85,7 +87,7 @@ export class OllamaProvider extends BaseProvider {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(body),
-      signal: options?.signal,
+      signal: this.getFetchSignal(options),
     });
 
     if (!response.ok) {
@@ -126,7 +128,7 @@ export class OllamaProvider extends BaseProvider {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(body),
-      signal: options?.signal,
+      signal: this.getFetchSignal(options),
     });
 
     if (!response.ok) {
@@ -200,6 +202,7 @@ export class OllamaProvider extends BaseProvider {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ model, input: text }),
+      signal: this.getFetchSignal(options as { signal?: AbortSignal } | undefined),
     });
     if (!response.ok) {
       const error = await response.text();
@@ -227,6 +230,7 @@ export class OllamaProvider extends BaseProvider {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ model, input: texts }),
+      signal: this.getFetchSignal(options as { signal?: AbortSignal } | undefined),
     });
     if (!response.ok) {
       const error = await response.text();

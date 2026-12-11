@@ -9,7 +9,7 @@ import type {
   ChatResponse,
   AIProviderType,
 } from './types.js';
-import { stableMessageKey } from './helpers.js';
+import { stableScopedChatCacheKey, resolveModelForCache } from './helpers.js';
 import {
   runChatRetryLadder,
   createRetryLadderState,
@@ -49,18 +49,29 @@ export async function orchestratorChat(
   messages: ChatMessage[],
   options?: ChatOptions & { provider?: AIProviderType },
 ): Promise<ChatResponse> {
-  const cacheKey = await stableMessageKey(messages);
+  // T2-H7: resolve the target provider/model BEFORE the cache lookup so the
+  // scoped key can bind the message hash to this request's actual target.
+  const provider = ctx.resolveProvider(options?.provider, options?.agentRole);
+  const scopedModel = resolveModelForCache(provider, options);
+  const cacheKey = await stableScopedChatCacheKey({
+    provider,
+    model: scopedModel,
+    messages,
+    options,
+  });
 
   try {
-    const cached = await ctx.semanticCache.get(cacheKey);
-    if (cached) {
-      return cached as ChatResponse;
+    const cached = (await ctx.semanticCache.get(cacheKey)) as ChatResponse | null;
+    // Defensive guard: a stale/foreign entry (legacy unscoped key, race, or
+    // poisoned cache) whose real provider/model differs from this request's
+    // scoped target is treated as a miss, never replayed.
+    if (cached && cached.provider === provider.type && cached.model === scopedModel) {
+      return cached;
     }
   } catch (err) {
     console.warn('[SemanticCache] get error:', err);
   }
 
-  const provider = ctx.resolveProvider(options?.provider, options?.agentRole);
   ctx.budgetManager.checkBudget(0);
 
   const maxAttempts = ctx.config.retryAttempts ?? 2;
@@ -88,10 +99,16 @@ export async function orchestratorChat(
     maxAttempts,
   );
 
-  try {
-    await ctx.semanticCache.set(cacheKey, response);
-  } catch (err) {
-    console.warn('[SemanticCache] set error:', err);
+  // T2-H7: only cache under the scoped key when the REAL provider/model of
+  // the response (which may have come from a fallback provider) match the
+  // scoped target. A fallback response cached under the primary's key would
+  // poison later requests for the primary.
+  if (response.provider === provider.type && response.model === scopedModel) {
+    try {
+      await ctx.semanticCache.set(cacheKey, response);
+    } catch (err) {
+      console.warn('[SemanticCache] set error:', err);
+    }
   }
 
   return response;
@@ -103,11 +120,22 @@ export async function* orchestratorChatStream(
   messages: ChatMessage[],
   options?: ChatOptions & { provider?: AIProviderType },
 ): AsyncGenerator<AIStreamChunk> {
-  const cacheKey = await stableMessageKey(messages);
+  // T2-H7: resolve the target provider/model BEFORE the cache lookup so the
+  // scoped key can bind the message hash to this request's actual target.
+  const provider = ctx.resolveProvider(options?.provider, options?.agentRole);
+  const scopedModel = resolveModelForCache(provider, options);
+  const cacheKey = await stableScopedChatCacheKey({
+    provider,
+    model: scopedModel,
+    messages,
+    options,
+  });
 
   try {
     const cached = (await ctx.semanticCache.get(cacheKey)) as ChatResponse | null;
-    if (cached) {
+    // Defensive guard: never yield a cached response whose real
+    // provider/model differ from this request's scoped target.
+    if (cached && cached.provider === provider.type && cached.model === scopedModel) {
       yield {
         content: cached.content,
         done: true,
@@ -121,13 +149,12 @@ export async function* orchestratorChatStream(
     console.warn('[SemanticCache] get stream error:', err);
   }
 
-  const provider = ctx.resolveProvider(options?.provider, options?.agentRole);
   ctx.budgetManager.checkBudget(0);
 
   const maxAttempts = ctx.config.retryAttempts ?? 2;
   let accumulatedContent = '';
   let resolvedProvider = provider.type;
-  let resolvedModel = options?.model || provider.defaultModel || 'default';
+  let resolvedModel = scopedModel;
   let finalUsage = { promptTokens: 0, completionTokens: 0, totalTokens: 0 };
   let finalFinishReason: 'stop' | 'length' | 'error' | 'aborted' | undefined;
   let success = false;
@@ -373,9 +400,14 @@ export async function* orchestratorChatStream(
     finishReason: finalFinishReason ?? 'stop',
   };
 
-  try {
-    await ctx.semanticCache.set(cacheKey, completeResponse);
-  } catch (err) {
-    console.warn('[SemanticCache] set stream error:', err);
+  // T2-H7: completeResponse carries the REAL (possibly fallback) provider/
+  // model. Only cache it under the scoped key when they still match the
+  // scoped target; a fallback response must not poison the primary's entry.
+  if (completeResponse.provider === provider.type && completeResponse.model === scopedModel) {
+    try {
+      await ctx.semanticCache.set(cacheKey, completeResponse);
+    } catch (err) {
+      console.warn('[SemanticCache] set stream error:', err);
+    }
   }
 }
