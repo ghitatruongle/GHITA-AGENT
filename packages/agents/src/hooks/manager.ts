@@ -371,7 +371,10 @@ export class HookManager {
         }
         // Exit code 2 = blocking verdict (matches the Claude Code hooks contract).
         if (code === 2) {
-          const payload = stdout.trim();
+          const payload = stdout
+            .split(HOOK_STDOUT_TRUNCATION_MARKER)
+            .join('')
+            .trim();
           const reason = stdoutTruncated
             ? `${payload}${HOOK_STDOUT_TRUNCATION_MARKER}`
             : payload;
