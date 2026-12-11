@@ -38,7 +38,7 @@ jobs:
         uses: rustsec/audit-check@v2
         with:
           token: ${{ secrets.GITHUB_TOKEN }}
-          lockfile: apps/desktop/src-tauri/Cargo.lock
+          working-directory: apps/desktop/src-tauri
 
       - uses: dtolnay/rust-toolchain@master
         with:
@@ -92,17 +92,10 @@ jobs:
 
       - run: pnpm install --frozen-lockfile
 
-      - name: Generate SBOM (npm format)
+      - name: Generate SBOM
         run: |
-          npm install -g @cyclonedx/cyclonedx-npm@1
-          export PATH="$(npm bin -g):$PATH"
-          cyclonedx-npm --ignore-npm-errors --output-file sbom.npm.json --output-reproducible
-
-      - name: Generate SPDX SBOM
-        run: |
-          npm install -g spdx-sbom-generator
-          export PATH="$(npm bin -g):$PATH"
-          spdx-sbom-generator -p . -o sbom.spdx.json
+          npx -y @cyclonedx/cdxgen@12 -t js --no-install-deps --no-recurse --format cyclonedx --output sbom.npm.json .
+          test -s sbom.npm.json
 
       - name: Upload SBOM artifacts
         uses: actions/upload-artifact@v4
@@ -118,7 +111,6 @@ jobs:
         with:
           files: |
             sbom.npm.json
-            sbom.spdx.json
 
   semgrep-scan:
     runs-on: ubuntu-latest

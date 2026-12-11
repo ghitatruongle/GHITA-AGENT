@@ -117,6 +117,7 @@ impl TerminalManager {
         self.inner.kill_session(id);
     }
 
+    #[allow(dead_code)]
     fn list(&self) -> Vec<TerminalSessionInfo> {
         self.inner.list().into_iter().map(session_info).collect()
     }

@@ -197,9 +197,7 @@ describe('ContentAddressedIndex', () => {
     // One entry whose excerpt list alone busts the cap must not be retained
     // (and inserting it must not error or leak the accounting).
     const huge =
-      'export function hugeFn() {\n' +
-      Array.from({ length: 400 }, (_, i) => `  const v${i} = "value number ${i} padding padding";`).join('\n') +
-      '\n  return v0;\n}\n';
+      `export function hugeFn() {\n${Array.from({ length: 400 }, (_, i) => `  const v${i} = "value number ${i} padding padding";`).join('\n')}\n  return v0;\n}\n`;
     fs.writeFileSync(path.join(tmpDir, 'huge.ts'), huge, 'utf-8');
     await index.compute(path.join(tmpDir, 'huge.ts'), { content: huge });
 

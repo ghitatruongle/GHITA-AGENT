@@ -99,6 +99,7 @@ fn normalize_path(p: &Path) -> PathBuf {
     // so a symlink/junction pointing into a credential dir (.ssh) bypassed the
     // secret-path guard. Retry with the \\?\ verbatim prefix (resolves long paths
     // AND symlinks) before falling back to raw.
+    #[allow(clippy::bind_instead_of_map)]
     let c = p
         .canonicalize()
         .or_else(|_| {
@@ -1399,7 +1400,7 @@ async fn start_server(
 
         // Audit src-tauri #19: verify the sidecar bundle hash before running it
         // with GHITA_SESSION_TOKEN (fail-closed on tamper; warn+allow on missing).
-        verify_bundled_script(&server_script)?;
+        verify_bundled_script(server_script)?;
 
         let mut command = std::process::Command::new(node_command);
         command
