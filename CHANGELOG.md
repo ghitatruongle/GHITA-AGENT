@@ -5,6 +5,14 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.0.3](https://github.com/ghitatruongle/GHITA-AGENT/compare/ghita-coding-agent-v0.0.2...ghita-coding-agent-v0.0.3) (2026-12-14)
+
+
+### Bug Fixes
+
+* **ci:** green all workflows + dogfood 17/17 ([e615457](https://github.com/ghitatruongle/GHITA-AGENT/commit/e615457a3e9324e890ef0fec246c55fd9967585e))
+* **ci:** resolve all failing workflows ([fb82367](https://github.com/ghitatruongle/GHITA-AGENT/commit/fb823678a41c698c57cfd74dac599b7da2b845a5))
+
 ## [0.0.2] - 2026-12-13
 
 > Chủ đề: **Đóng băng bản thử nghiệm v0.0.2-beta thành bản 0.0.2 chính thức** — siết chặt an toàn đường ghi và chạy lệnh, ghép nối điện thoại được niêm phong chuẩn mới, và chuyển nhiều tính năng nặng sang mã Rust biên dịch sẵn.
