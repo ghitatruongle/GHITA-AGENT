@@ -1,6 +1,7 @@
 import Database from 'better-sqlite3';
 import fs from 'fs';
 import path from 'path';
+import { loadNative } from '@ghita/native-bridge';
 import type { ChatMessage, ChatOptions, ChatResponse } from '../types.js';
 
 export interface BudgetConfig {
@@ -43,6 +44,212 @@ export const MODEL_PRICING: Record<string, { input: number; output: number }> = 
   ollama: { input: 0.0, output: 0.0 },
 };
 
+// ---- Native routing circuit breaker (crates/routing/src/napi.rs) ----
+//
+// Pure-transition exports; TS keeps the per-model Maps above. This class's
+// breaker is simpler than the Rust machine (no half-open, no totals/window):
+// threshold 3 consecutive failures ⇒ unhealthy for 60s, re-armed by every
+// further failure; success resets. The config below passes those exact
+// constants through (the Rust defaults of 3 / 30_000 stay untouched —
+// open_duration_ms is overridden to 60_000 here).
+
+const CIRCUIT_FAILURE_THRESHOLD = 3;
+const CIRCUIT_UNHEALTHY_MS = 60_000;
+
+/** JS surface of the routing addon the circuit helpers use. All members
+ * optional: an older/absent addon degrades each helper to its JS fallback. */
+type RoutingCircuitOnFailureFn = (stateJson: string, nowMs: number, configJson: string) => string;
+type RoutingCircuitOnSuccessFn = (stateJson: string, configJson: string) => string;
+type RoutingCheckCircuitOpenFn = (stateJson: string, nowMs: number) => string;
+
+interface RoutingNativeLike {
+  routingCircuitOnFailure?: unknown;
+  routingCircuitOnSuccess?: unknown;
+  routingCheckCircuitOpen?: unknown;
+}
+
+/** Rust CircuitBreakerState (snake_case); circuit_state uses the serde
+ * lowercase spelling ('halfopen', not TS's 'half-open'). */
+interface NativeCircuitState {
+  consecutive_failures: number;
+  total_failures: number;
+  total_successes: number;
+  recent_results: boolean[];
+  circuit_state: 'closed' | 'open' | 'halfopen';
+  circuit_opened_until: number;
+  half_open_successes: number;
+}
+
+/** routingCircuitOnFailure result. */
+interface NativeFailureTransition {
+  state: NativeCircuitState;
+  fired: boolean;
+}
+
+/** routingCheckCircuitOpen result. */
+interface NativeCircuitOpenCheck {
+  isOpen: boolean;
+  state: NativeCircuitState;
+}
+
+/** Rust CircuitBreakerConfig (snake_case) carrying this class's constants. */
+const NATIVE_CIRCUIT_CONFIG: {
+  failure_threshold: number;
+  open_duration_ms: number;
+  half_open_probes: number;
+  failure_rate_threshold: number;
+  minimum_requests: number;
+  success_window: number;
+} = {
+  failure_threshold: CIRCUIT_FAILURE_THRESHOLD,
+  open_duration_ms: CIRCUIT_UNHEALTHY_MS,
+  half_open_probes: 1,
+  failure_rate_threshold: 0,
+  minimum_requests: 5,
+  success_window: 20,
+};
+
+function loadRoutingNative(): RoutingNativeLike | null {
+  try {
+    const bridge = loadNative<RoutingNativeLike>('routing', undefined as unknown as RoutingNativeLike);
+    return bridge?.native && typeof bridge.impl === 'object' ? bridge.impl : null;
+  } catch {
+    return null; // addon absent/broken — probe yields null, JS path runs
+  }
+}
+
+/** Defensive shape check before trusting a native-computed state
+ * (same contract as router/fallback.ts's isValidNativeCircuitState). */
+function isValidNativeCircuitState(s: unknown): s is NativeCircuitState {
+  if (typeof s !== 'object' || s === null) return false;
+  const o = s as Record<string, unknown>;
+  return (
+    typeof o.consecutive_failures === 'number' &&
+    Number.isFinite(o.consecutive_failures) &&
+    typeof o.total_failures === 'number' &&
+    typeof o.total_successes === 'number' &&
+    Array.isArray(o.recent_results) &&
+    o.recent_results.every((r) => typeof r === 'boolean') &&
+    (o.circuit_state === 'closed' || o.circuit_state === 'open' || o.circuit_state === 'halfopen') &&
+    typeof o.circuit_opened_until === 'number' &&
+    Number.isFinite(o.circuit_opened_until) &&
+    typeof o.half_open_successes === 'number'
+  );
+}
+
+/** Encode this class's two Maps into the Rust state for one native call.
+ * Mutations (fail/success) always encode 'closed' with the real counter so
+ * Rust's closed→open transition fires exactly at the threshold and re-arms
+ * on every further failure (Rust never refreshes the window from 'open') —
+ * matching the JS semantics. Only the open-check encodes 'open' (when the
+ * window is still armed); an expired window encodes 'closed' so Rust never
+ * flips it to 'halfopen' (this class has no half-open state). */
+function toNativeState(failures: number, unhealthyUntil: number, forOpenCheck: boolean): NativeCircuitState {
+  return {
+    consecutive_failures: failures,
+    total_failures: 0,
+    total_successes: 0,
+    recent_results: [],
+    circuit_state: forOpenCheck && unhealthyUntil > 0 ? 'open' : 'closed',
+    circuit_opened_until: forOpenCheck ? unhealthyUntil : 0,
+    half_open_successes: 0,
+  };
+}
+
+/** Shape check for states written back into the Maps: valid Rust state,
+ * never half-open output, counters sane (Rust counts are u32). */
+function isValidNativeStateForMaps(s: unknown): s is NativeCircuitState {
+  if (!isValidNativeCircuitState(s)) return false;
+  return (
+    s.consecutive_failures >= 0 &&
+    s.circuit_opened_until >= 0 &&
+    s.circuit_state !== 'halfopen'
+  );
+}
+
+// Known-answer probes (modelled on semantic-dedup's probeCosineBatch): each
+// export must be callable and return the exact transition the JS semantics
+// require for a fixed input; anything else → null (JS fallback, re-probed
+// next call until latched by a real call).
+
+function probeRoutingCircuitOnFailure(impl: RoutingNativeLike | null): RoutingCircuitOnFailureFn | null {
+  const fn = impl?.routingCircuitOnFailure;
+  if (typeof fn !== 'function') return null;
+  try {
+    const probe = (fn as RoutingCircuitOnFailureFn)(
+      JSON.stringify(toNativeState(1, 0, false)),
+      1_000,
+      JSON.stringify(NATIVE_CIRCUIT_CONFIG),
+    );
+    const parsed: unknown = JSON.parse(probe);
+    if (
+      typeof parsed !== 'object' ||
+      parsed === null ||
+      typeof (parsed as NativeFailureTransition).fired !== 'boolean' ||
+      !isValidNativeStateForMaps((parsed as NativeFailureTransition).state)
+    ) {
+      return null;
+    }
+    const next = (parsed as NativeFailureTransition).state;
+    return next.consecutive_failures === 2 && next.circuit_opened_until === 0 ? (fn as RoutingCircuitOnFailureFn) : null;
+  } catch {
+    return null;
+  }
+}
+
+function probeRoutingCircuitOnSuccess(impl: RoutingNativeLike | null): RoutingCircuitOnSuccessFn | null {
+  const fn = impl?.routingCircuitOnSuccess;
+  if (typeof fn !== 'function') return null;
+  try {
+    const probe = (fn as RoutingCircuitOnSuccessFn)(
+      JSON.stringify(toNativeState(1, 0, false)),
+      JSON.stringify(NATIVE_CIRCUIT_CONFIG),
+    );
+    const parsed: unknown = JSON.parse(probe);
+    if (!isValidNativeStateForMaps(parsed)) return null;
+    return parsed.consecutive_failures === 0 ? (fn as RoutingCircuitOnSuccessFn) : null;
+  } catch {
+    return null;
+  }
+}
+
+function probeRoutingCheckCircuitOpen(impl: RoutingNativeLike | null): RoutingCheckCircuitOpenFn | null {
+  const fn = impl?.routingCheckCircuitOpen;
+  if (typeof fn !== 'function') return null;
+  const call = fn as RoutingCheckCircuitOpenFn;
+  try {
+    // Fixed input: open window armed until 61_000 …
+    const probe = call(JSON.stringify(toNativeState(3, 61_000, true)), 1_000);
+    const parsed: unknown = JSON.parse(probe);
+    if (
+      typeof parsed !== 'object' ||
+      parsed === null ||
+      typeof (parsed as NativeCircuitOpenCheck).isOpen !== 'boolean' ||
+      !isValidNativeCircuitState((parsed as NativeCircuitOpenCheck).state)
+    ) {
+      return null;
+    }
+    // … must still be open (and must not flip to half-open) at 1_000 …
+    if ((parsed as NativeCircuitOpenCheck).isOpen !== true) return null;
+    if ((parsed as NativeCircuitOpenCheck).state.circuit_state === 'halfopen') return null;
+    // … and must report not-open once expired (encoded 'closed' by us).
+    const expired: unknown = JSON.parse(call(JSON.stringify(toNativeState(3, 0, true)), 1_000));
+    if (
+      typeof expired !== 'object' ||
+      expired === null ||
+      typeof (expired as NativeCircuitOpenCheck).isOpen !== 'boolean' ||
+      !isValidNativeCircuitState((expired as NativeCircuitOpenCheck).state) ||
+      (expired as NativeCircuitOpenCheck).isOpen !== false ||
+      (expired as NativeCircuitOpenCheck).state.circuit_state === 'halfopen'
+    ) {
+      return null;
+    }
+    return call;
+  } catch {
+    return null;
+  }
+}
+
 export class FallbackManager {
   private db: Database.Database | null = null;
   private dbPath: string;
@@ -75,6 +282,14 @@ export class FallbackManager {
   // Health and Circuit Breaker Registry
   private consecutiveModelFailures = new Map<string, number>();
   private modelUnhealthyUntil = new Map<string, number>();
+
+  // Native routing circuit breaker (crates/routing/src/napi.rs): pure
+  // transitions probed lazily once per instance; see probeRoutingCircuit
+  // below. undefined = not probed yet, fn = probed OK, null = latched off
+  // (addon absent/broken, or a malformed reply — JS then runs unchanged).
+  private nativeCircuitOnFailure: RoutingCircuitOnFailureFn | null | undefined;
+  private nativeCircuitOnSuccess: RoutingCircuitOnSuccessFn | null | undefined;
+  private nativeCheckCircuitOpen: RoutingCheckCircuitOpenFn | null | undefined;
 
   constructor(
     options: {
@@ -416,11 +631,7 @@ budget:
       : this.fallbackChain;
 
     // Filter chain based on Circuit Breaker health status
-    const now = Date.now();
-    const healthyChain = chain.filter((model) => {
-      const unhealthyUntil = this.modelUnhealthyUntil.get(model) || 0;
-      return unhealthyUntil <= now;
-    });
+    const healthyChain = chain.filter((model) => !this.isModelUnhealthy(model));
     const activeChain = healthyChain.length > 0 ? healthyChain : chain;
 
     const promptTokens = this.countMessagesTokens(messages);
@@ -453,8 +664,7 @@ budget:
         clearTimeout(timeoutHandle);
         ac.abort(); // release resources; the call already resolved
 
-        this.consecutiveModelFailures.set(model, 0);
-        this.modelUnhealthyUntil.delete(model);
+        this.recordModelSuccess(model);
 
         const responsePromptTokens = response.usage?.promptTokens ?? promptTokens;
         const responseCompletionTokens =
@@ -483,15 +693,7 @@ budget:
         if (!ac.signal.aborted) ac.abort();
         _lastError = err instanceof Error ? err : new Error(String(err));
 
-        const currentFailures = (this.consecutiveModelFailures.get(model) || 0) + 1;
-        this.consecutiveModelFailures.set(model, currentFailures);
-        if (currentFailures >= 3) {
-          
-          this.modelUnhealthyUntil.set(model, Date.now() + 60000);
-          console.warn(
-            `[CircuitBreaker] Model ${model} has failed ${currentFailures} times consecutively. Marking as unhealthy for 60s.`,
-          );
-        }
+        this.recordModelFailure(model);
 
         this.logCost({
           sessionId: this.sessionId,
@@ -553,6 +755,163 @@ budget:
       throw new Error(
         `All remote providers and local Ollama fallback failed. Last error: ${localMessage}. Primary chain error: ${_lastError?.message || 'none'}`,
       );
+    }
+  }
+
+  // Circuit-breaker health transitions: native-first (routing addon), JS
+  // fallback verbatim (addon absent/broken → state Maps behave exactly as
+  // before). This class has NO half-open state: healthy = unhealthyUntil
+  // expired/absent (no transition on read), a failure at/over the threshold
+  // re-arms the 60s window even while unhealthy, and a success always resets
+  // the counter and clears the window. The native helpers encode that onto
+  // the Rust closed/open machine (mutations always 'closed' with the real
+  // counter; only the open-check encodes 'open', and half-open output is
+  // rejected) — see the probe/encode comments below.
+
+  private isModelUnhealthy(model: string): boolean {
+    // Native-first: Rust evaluates the window (now < openedUntil ⇒ open).
+    const checked = this.nativeCheckModelOpen(model);
+    if (checked !== null) return checked;
+
+    // ---- JS fallback (original logic; addon absent or errored) ----
+    const unhealthyUntil = this.modelUnhealthyUntil.get(model) || 0;
+    return unhealthyUntil > Date.now();
+  }
+
+  private recordModelSuccess(model: string): void {
+    // Native-first: Rust computes the pure transition (reset counter).
+    const cleared = this.nativeRecordModelSuccess(model);
+    if (cleared) return;
+
+    // ---- JS fallback (original logic; addon absent or errored) ----
+    this.consecutiveModelFailures.set(model, 0);
+    this.modelUnhealthyUntil.delete(model);
+  }
+
+  private recordModelFailure(model: string): void {
+    // Native-first: Rust computes counter + the 60s window; the warning
+    // message itself stays in TS so its wording is unchanged either way.
+    const failed = this.nativeRecordModelFailure(model);
+    if (failed) {
+      if (failed >= CIRCUIT_FAILURE_THRESHOLD) {
+        console.warn(
+          `[CircuitBreaker] Model ${model} has failed ${failed} times consecutively. Marking as unhealthy for 60s.`,
+        );
+      }
+      return;
+    }
+
+    // ---- JS fallback (original logic; addon absent or errored) ----
+    const currentFailures = (this.consecutiveModelFailures.get(model) || 0) + 1;
+    this.consecutiveModelFailures.set(model, currentFailures);
+    if (currentFailures >= CIRCUIT_FAILURE_THRESHOLD) {
+      this.modelUnhealthyUntil.set(model, Date.now() + CIRCUIT_UNHEALTHY_MS);
+      console.warn(
+        `[CircuitBreaker] Model ${model} has failed ${currentFailures} times consecutively. Marking as unhealthy for 60s.`,
+      );
+    }
+  }
+
+  // Native routing circuit breaker (crates/routing/src/napi.rs) — pure
+  // transitions; the two state Maps above stay the only stored health state
+  // and this layer only translates in/out. Each export is probed lazily on
+  // first use per instance (modelled on semantic-dedup's cosineBatch probe);
+  // a failed probe latches that export off for the instance and every caller
+  // then runs the JS fallback above. A throw/malformed reply on a real call
+  // likewise latches the export off — never a partial state write.
+
+  private getNativeCircuitOnFailure(): RoutingCircuitOnFailureFn | null {
+    if (this.nativeCircuitOnFailure === undefined) {
+      this.nativeCircuitOnFailure = probeRoutingCircuitOnFailure(loadRoutingNative());
+    }
+    return this.nativeCircuitOnFailure;
+  }
+
+  private getNativeCircuitOnSuccess(): RoutingCircuitOnSuccessFn | null {
+    if (this.nativeCircuitOnSuccess === undefined) {
+      this.nativeCircuitOnSuccess = probeRoutingCircuitOnSuccess(loadRoutingNative());
+    }
+    return this.nativeCircuitOnSuccess;
+  }
+
+  private getNativeCheckCircuitOpen(): RoutingCheckCircuitOpenFn | null {
+    if (this.nativeCheckCircuitOpen === undefined) {
+      this.nativeCheckCircuitOpen = probeRoutingCheckCircuitOpen(loadRoutingNative());
+    }
+    return this.nativeCheckCircuitOpen;
+  }
+
+  private nativeCheckModelOpen(model: string): boolean | null {
+    const fn = this.getNativeCheckCircuitOpen();
+    if (!fn) return null;
+    try {
+      const raw = fn(JSON.stringify(toNativeState(this.consecutiveModelFailures.get(model) || 0, this.modelUnhealthyUntil.get(model) || 0, true)), Date.now());
+      const parsed: unknown = JSON.parse(raw);
+      if (
+        typeof parsed !== 'object' ||
+        parsed === null ||
+        typeof (parsed as NativeCircuitOpenCheck).isOpen !== 'boolean' ||
+        !isValidNativeCircuitState((parsed as NativeCircuitOpenCheck).state) ||
+        (parsed as NativeCircuitOpenCheck).state.circuit_state === 'halfopen'
+      ) {
+        throw new Error('malformed routingCheckCircuitOpen reply');
+      }
+      return (parsed as NativeCircuitOpenCheck).isOpen;
+    } catch {
+      this.nativeCheckCircuitOpen = null; // latch off for this instance
+      return null;
+    }
+  }
+
+  private nativeRecordModelSuccess(model: string): boolean {
+    const fn = this.getNativeCircuitOnSuccess();
+    if (!fn) return false;
+    try {
+      const raw = fn(JSON.stringify(toNativeState(this.consecutiveModelFailures.get(model) || 0, 0, false)), JSON.stringify(NATIVE_CIRCUIT_CONFIG));
+      const parsed: unknown = JSON.parse(raw);
+      if (!isValidNativeStateForMaps(parsed)) {
+        throw new Error('malformed routingCircuitOnSuccess reply');
+      }
+      this.consecutiveModelFailures.set(model, parsed.consecutive_failures);
+      if (parsed.circuit_opened_until > 0) {
+        this.modelUnhealthyUntil.set(model, parsed.circuit_opened_until);
+      } else {
+        this.modelUnhealthyUntil.delete(model);
+      }
+      return true;
+    } catch {
+      this.nativeCircuitOnSuccess = null; // latch off for this instance
+      return false;
+    }
+  }
+
+  /** Returns the model failure count after the transition, or null. */
+  private nativeRecordModelFailure(model: string): number | null {
+    const fn = this.getNativeCircuitOnFailure();
+    if (!fn) return null;
+    try {
+      const now = Date.now();
+      const raw = fn(JSON.stringify(toNativeState(this.consecutiveModelFailures.get(model) || 0, 0, false)), now, JSON.stringify(NATIVE_CIRCUIT_CONFIG));
+      const parsed: unknown = JSON.parse(raw);
+      if (
+        typeof parsed !== 'object' ||
+        parsed === null ||
+        typeof (parsed as NativeFailureTransition).fired !== 'boolean' ||
+        !isValidNativeStateForMaps((parsed as NativeFailureTransition).state)
+      ) {
+        throw new Error('malformed routingCircuitOnFailure reply');
+      }
+      const next = (parsed as NativeFailureTransition).state;
+      this.consecutiveModelFailures.set(model, next.consecutive_failures);
+      if (next.circuit_opened_until > 0) {
+        this.modelUnhealthyUntil.set(model, next.circuit_opened_until);
+      } else {
+        this.modelUnhealthyUntil.delete(model);
+      }
+      return next.consecutive_failures;
+    } catch {
+      this.nativeCircuitOnFailure = null; // latch off for this instance
+      return null;
     }
   }
 

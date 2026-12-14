@@ -24,7 +24,7 @@ const monitor = new ErrorMonitor({
   sentry: {
     dsn: process.env.SENTRY_DSN!,
     environment: process.env.NODE_ENV ?? 'development',
-    release: 'ghita@0.0.3',
+    release: 'ghita@0.0.2-beta',
     sampleRate: 1.0,
     tracesSampleRate: 0.1,
   },
@@ -53,12 +53,14 @@ monitor.on('alert', (a) => console.warn('Alert:', a));
 ## Wrap async work
 
 ```typescript
+const tracer = new Tracer();
+
 const result = await monitor.withTransaction(
   'POST /chat',
   'http.server',
   { provider: 'openai' },
   async (tx) => {
-    return monitor.withSpan('ai.chat', { model: 'gpt-4o' }, async (span) => {
+    return tracer.withSpan('ai.chat', { model: 'gpt-4o' }, async (span) => {
       const response = await openai.chat(messages);
       return response;
     });

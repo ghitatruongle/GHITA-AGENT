@@ -2,6 +2,7 @@
 //! Exposes inverted-index BM25, RRF fusion, vector search, and splitters to JS.
 
 use crate::{
+    cosine_batch as core_cosine_batch, cosine_batch_flat as core_cosine_batch_flat,
     importance as core_importance, rrf_fuse as core_rrf_fuse, splitters as core_splitters,
     vector_search as core_vector_search, BM25Index as CoreBM25Index, Chunk as CoreChunk,
 };
@@ -151,6 +152,36 @@ pub fn vector_search(
     }
 }
 
+/// Batch cosine similarity (f64): one query against many candidates in a
+/// single napi crossing. JS: cosineBatch(query, candidates) -> number[].
+/// Semantics match the pure core (`cosine_batch` in lib.rs): length
+/// mismatch or empty -> 0, zero norm -> 0. Result order mirrors input.
+#[napi]
+pub fn cosine_batch(query: Vec<f64>, candidates: Vec<Vec<f64>>) -> Vec<f64> {
+    core_cosine_batch(&query, &candidates)
+}
+
+/// Batch cosine similarity (f64) over ONE flat buffer — the fast napi
+/// crossing for large candidate sets. JS: cosineBatchFlat(query, flat, dim)
+/// -> number[], where `flat` is a Float64Array holding `dim`-sized
+/// candidates back-to-back (row-major). Typed-array inputs are borrowed
+/// zero-copy (same idiom as `vector_search`'s Float32Array params above);
+/// only the returned scores cross as a plain JS array, same as
+/// `cosine_batch`.
+///
+/// Contract matches the core (`cosine_batch_flat` in lib.rs): only complete
+/// `dim` slices score (trailing partial slice dropped, result length
+/// floor(flat.length / dim)); `dim != query.length` -> all zeros; zero norm
+/// -> 0; degenerate `dim == 0` -> one 0 per flat element. Passing a
+/// non-Float64 typed array (or a plain array) throws at the boundary —
+/// napi validates the element type.
+#[napi]
+pub fn cosine_batch_flat(query: Float64Array, flat: Float64Array, dim: u32) -> Vec<f64> {
+    let query_slice: &[f64] = &query;
+    let flat_slice: &[f64] = &flat;
+    core_cosine_batch_flat(query_slice, flat_slice, dim as usize)
+}
+
 /// Split markdown text into chunks native.
 #[napi]
 pub fn split_markdown_native(
@@ -217,4 +248,74 @@ pub fn split_fixed_native(
 #[napi]
 pub fn shared_counts_native(tokens: Vec<Vec<u32>>, group: Vec<u32>) -> Vec<u32> {
     core_importance::shared_counts(&tokens, &group)
+}
+
+/// Per-entry counts of entries whose Jaccard similarity exceeds `threshold`
+/// (strict `>`, matching `shared_counts_native`'s idiom) for memory
+/// compaction. JS export: `jaccardCountsFlat(tokenIds, offsets, uniqueCounts,
+/// threshold)` -> number[], where the first three arguments are ONE flat
+/// Uint32Array each (pass plain `number[]` — napi converts it to the
+/// `Vec<u32>` parameters; a `Uint32Array` also converts, at a copy) instead
+/// of `number[][]`:
+/// - `tokenIds` holds every entry's sorted-unique vocab-ids back-to-back;
+/// - `offsets[i]..offsets[i + 1]` is entry i's span (`offsets.length` is
+///   `uniqueCounts.length + 1`, starting at 0);
+/// - `uniqueCounts[i]` is entry i's span length.
+/// Semantics (incl. empty-set parity with compact.ts `jaccardSimilarity`)
+/// live in the core `jaccard_counts_flat` (lib.rs). Invalid layout ->
+/// zeros of length `uniqueCounts.length` (never throws/panics), so the JS
+/// side can validate length and fall back like it does for
+/// `sharedCountsNative`. A non-finite `threshold` is sanitized to 0.3 (the
+/// shared-counts boundary), mirroring this module's k1/b sanitization.
+#[napi]
+pub fn jaccard_counts_flat(
+    token_ids: Vec<u32>,
+    offsets: Vec<u32>,
+    unique_counts: Vec<u32>,
+    threshold: f64,
+) -> Vec<u32> {
+    let threshold = if threshold.is_finite() {
+        threshold
+    } else {
+        0.3
+    };
+    crate::jaccard_counts_flat(&token_ids, &offsets, &unique_counts, threshold)
+}
+
+/// Directed Jaccard-threshold adjacency for `deduplicate` / `groupSimilar`:
+/// `edges[i * n + j] == 1` iff `jaccard(entry_i, entry_j) >= threshold`
+/// (i != j; diagonal 0), `n = uniqueCounts.length`. JS export:
+/// `jaccardAdjacencyFlat(tokenIds, offsets, uniqueCounts, threshold)` ->
+/// QueryResult-shaped `{ ids, scores }` where `scores` is a Float32Array
+/// mirror of the 0/1 adjacency bytes (the crate's established flat-return
+/// idiom — see `rrf_fuse`/`vector_search`): row i, column j at
+/// `scores[i * n + j]`. There is no per-destination id list for a matrix,
+/// so `ids` carries the row indices `0..n` for convenience. `>=` matches
+/// both TS callers (`dedupThreshold` default 0.9, `mergeThreshold` default
+/// 0.7); layout/semantics in the core `jaccard_adjacency_flat` (lib.rs).
+/// Invalid layout or a `scores` length mismatch must never reach JS: the
+/// result is zero-filled with the `uniqueCounts.length²` shape preserved.
+/// Non-finite `threshold` sanitizes to 0.7 (merge default), same idiom as
+/// `jaccard_counts_flat` above but at this function's caller boundary.
+/// Note the O(n²) return: n = 5000 already means a 25M-element Float32Array
+/// (~100 MB) — callers must bound n before crossing.
+#[napi]
+pub fn jaccard_adjacency_flat(
+    token_ids: Vec<u32>,
+    offsets: Vec<u32>,
+    unique_counts: Vec<u32>,
+    threshold: f64,
+) -> QueryResult {
+    let n = unique_counts.len();
+    let threshold = if threshold.is_finite() {
+        threshold
+    } else {
+        0.7
+    };
+    let edges = crate::jaccard_adjacency_flat(&token_ids, &offsets, &unique_counts, threshold);
+    let ids: Vec<u32> = (0..n as u32).collect();
+    QueryResult {
+        ids: ids.into(),
+        scores: edges.into_iter().map(f32::from).collect::<Vec<f32>>().into(),
+    }
 }

@@ -150,7 +150,7 @@ describe('DSOOrchestrator — port mapping', () => {
       expect.objectContaining({
         HostConfig: expect.objectContaining({
           PortBindings: expect.objectContaining({
-            '53/udp': [{ HostIp: '0.0.0.0', HostPort: '5353' }],
+            '53/udp': [{ HostIp: '127.0.0.1', HostPort: '5353' }],
           }),
         }),
       }),
@@ -171,8 +171,8 @@ describe('DSOOrchestrator — port mapping', () => {
       expect.objectContaining({
         HostConfig: expect.objectContaining({
           PortBindings: expect.objectContaining({
-            '80/tcp': [{ HostIp: '0.0.0.0', HostPort: '8080' }],
-            '53/udp': [{ HostIp: '0.0.0.0', HostPort: '5353' }],
+            '80/tcp': [{ HostIp: '127.0.0.1', HostPort: '8080' }],
+            '53/udp': [{ HostIp: '127.0.0.1', HostPort: '5353' }],
           }),
         }),
       }),
@@ -190,7 +190,7 @@ describe('DSOOrchestrator — port mapping', () => {
       expect.objectContaining({
         HostConfig: expect.objectContaining({
           PortBindings: expect.objectContaining({
-            '3000/tcp': [{ HostIp: '0.0.0.0', HostPort: '' }],
+            '3000/tcp': [{ HostIp: '127.0.0.1', HostPort: '' }],
           }),
         }),
       }),
@@ -256,10 +256,29 @@ describe('DSOOrchestrator — volume mounts', () => {
       expect.objectContaining({
         HostConfig: expect.objectContaining({
           Binds: expect.arrayContaining([
-            '/data/pg:/var/lib/postgresql/data',
+            // Mounts are read-only unless the caller explicitly opts out.
+            '/data/pg:/var/lib/postgresql/data:ro',
             '/config/pg:/etc/postgresql:ro',
-            '/logs/pg:/var/log/postgresql',
+            '/logs/pg:/var/log/postgresql:ro',
           ]),
+        }),
+      }),
+    );
+  });
+
+  it('grants write access only when explicitly requested', async () => {
+    await dso.spawnContainer({
+      image: 'postgres:16',
+      name: 'pg-rw',
+      volumes: [
+        { hostPath: '/data/pg', containerPath: '/var/lib/postgresql/data', readOnly: false },
+      ],
+    });
+
+    expect(mockDocker.createContainer).toHaveBeenCalledWith(
+      expect.objectContaining({
+        HostConfig: expect.objectContaining({
+          Binds: expect.arrayContaining(['/data/pg:/var/lib/postgresql/data']),
         }),
       }),
     );

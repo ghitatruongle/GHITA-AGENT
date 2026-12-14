@@ -114,10 +114,23 @@ interface HnswIndexLike {
   clear(): void;
 }
 
+/** Result of the native batch reduce: best candidate position + its cosine. */
+export interface BatchCosineArgmaxResult {
+  /** Index into the candidates array, or -1 when the array was empty. */
+  index: number;
+  score: number;
+}
+
+export type BatchCosineArgmaxFn = (
+  query: number[],
+  candidates: number[][],
+) => BatchCosineArgmaxResult;
+
 type RustBindingsLike = {
   cosineSimilarity?: (a: number[], b: number[]) => number;
   batchCosineSimilarity?: (query: number[], candidates: number[][]) => number[];
   batchDecayScore?: (timestamps: number[], halfLifeMs: number, now: number) => number[];
+  batchCosineArgmax?: BatchCosineArgmaxFn;
   HnswIndex?: new (dim: number, m?: number, efConstruction?: number) => HnswIndexLike;
 };
 
@@ -194,6 +207,256 @@ export function getNativeCosine(): ((a: number[], b: number[]) => number) | null
   }
   nativeCosine = null;
   return null;
+}
+
+// ---------------------------------------------------------------------------
+// Batch cosine helpers (memory-napi block path)
+// ---------------------------------------------------------------------------
+//
+// `getNativeCosine` above only probes the single-vector export. The batch
+// exports (batchCosineSimilarity / batchDecayScore / batchCosineArgmax)
+// share the same addon file but older builds may lack some of them, so each
+// is probed separately with the same gating rule as the ingest retrieval
+// addon (packages/ingest/src/retrieval.ts probeCosineBatch): a missing or
+// malformed export resolves to null and every caller keeps its JS loop,
+// unchanged. Probes run once and cache; a runtime failure (throw, wrong
+// length, non-finite) disables the native leg for the rest of the process
+// and recomputes in JS — scores never change silently.
+
+export type BatchCosineFn = (query: number[], candidates: number[][]) => number[];
+export type BatchDecayFn = (timestamps: number[], halfLifeMs: number, now: number) => number[];
+
+/**
+ * Upper bound on elements handed to one native batch call. Each element
+ * crosses the NAPI boundary as an f64 and is copied to f32 in Rust, so an
+ * unbounded block would allocate ~12 bytes/element in transient buffers.
+ * 4M elements (~50MB transient worst case) keeps a pathological corpus on
+ * the zero-copy JS path instead of risking memory pressure; at that size
+ * the JS loop is slow but bounded and correct. Below the bound the native
+ * rayon path wins by a wide margin for the block sizes memory search
+ * actually uses (hundreds–thousands of 768/1536-dim vectors).
+ */
+export const NATIVE_BATCH_MAX_ELEMENTS = 4_000_000;
+
+function batchElementCount(candidates: readonly number[][]): number {
+  let total = 0;
+  for (const c of candidates) total += c.length;
+  return total;
+}
+
+let nativeBindingsCache: RustBindingsLike | null | undefined;
+let nativeBatchCosine: BatchCosineFn | null | undefined;
+let nativeBatchDecay: BatchDecayFn | null | undefined;
+let nativeBatchArgmax: BatchCosineArgmaxFn | null | undefined;
+
+function loadNativeBindings(): RustBindingsLike | null {
+  if (nativeBindingsCache !== undefined) return nativeBindingsCache;
+  try {
+    if (!runtimeRequire) {
+      nativeBindingsCache = null;
+      return null;
+    }
+    const candidates = [
+      '../../rust-napi/index.node',
+      '../../rust-napi/index.win32-x64-gnu.node',
+      '../rust-napi/index.node',
+      './rust/index.node',
+    ];
+    for (const candidate of candidates) {
+      try {
+        const mod = runtimeRequire(candidate) as RustBindingsLike;
+        if (mod && typeof mod === 'object' && Object.keys(mod).length > 0) {
+          nativeBindingsCache = mod;
+          return mod;
+        }
+      } catch {
+        // try the next candidate
+      }
+    }
+  } catch {
+    // ignore probe failures
+  }
+  nativeBindingsCache = null;
+  return null;
+}
+
+/** Probed `batchCosineSimilarity`, or null (missing/malformed addon). */
+export function getNativeBatchCosine(): BatchCosineFn | null {
+  if (nativeBatchCosine !== undefined) return nativeBatchCosine;
+  const fn = loadNativeBindings()?.batchCosineSimilarity;
+  if (typeof fn !== 'function') {
+    nativeBatchCosine = null;
+    return null;
+  }
+  try {
+    const probe = fn([1, 0], [[1, 0], [0, 1]]);
+    if (!Array.isArray(probe) || probe.length !== 2 || probe[0] !== 1 || probe[1] !== 0) {
+      nativeBatchCosine = null;
+      return null;
+    }
+  } catch {
+    nativeBatchCosine = null;
+    return null;
+  }
+  nativeBatchCosine = fn;
+  return fn;
+}
+
+/** Probed `batchDecayScore`, or null (missing/malformed addon). */
+export function getNativeBatchDecay(): BatchDecayFn | null {
+  if (nativeBatchDecay !== undefined) return nativeBatchDecay;
+  const fn = loadNativeBindings()?.batchDecayScore;
+  if (typeof fn !== 'function') {
+    nativeBatchDecay = null;
+    return null;
+  }
+  try {
+    // now=1000, half-life 1000: fresh → 1, one half-life old → 0.5.
+    const probe = fn([1000, 0], 1000, 1000);
+    if (
+      !Array.isArray(probe) ||
+      probe.length !== 2 ||
+      probe[0] !== 1 ||
+      Math.abs((probe[1] ?? NaN) - 0.5) > 1e-9
+    ) {
+      nativeBatchDecay = null;
+      return null;
+    }
+  } catch {
+    nativeBatchDecay = null;
+    return null;
+  }
+  nativeBatchDecay = fn;
+  return fn;
+}
+
+/** Probed `batchCosineArgmax`, or null (missing/malformed addon). */
+export function getNativeBatchArgmax(): BatchCosineArgmaxFn | null {
+  if (nativeBatchArgmax !== undefined) return nativeBatchArgmax;
+  const fn = loadNativeBindings()?.batchCosineArgmax;
+  if (typeof fn !== 'function') {
+    nativeBatchArgmax = null;
+    return null;
+  }
+  try {
+    const probe = fn([1, 0], [[0, 1], [1, 0]]);
+    if (!probe || probe.index !== 1 || probe.score !== 1) {
+      nativeBatchArgmax = null;
+      return null;
+    }
+    const empty = fn([1, 0], []);
+    if (!empty || empty.index !== -1 || empty.score !== 0) {
+      nativeBatchArgmax = null;
+      return null;
+    }
+  } catch {
+    nativeBatchArgmax = null;
+    return null;
+  }
+  nativeBatchArgmax = fn;
+  return fn;
+}
+
+function isWellFormedScores(scores: unknown, expected: number): scores is number[] {
+  return (
+    Array.isArray(scores) &&
+    scores.length === expected &&
+    scores.every((s) => typeof s === 'number' && Number.isFinite(s))
+  );
+}
+
+/**
+ * Cosine of `query` against every candidate, index-aligned with the input.
+ * One native rayon call when the addon provides it and the block is within
+ * the memory bound; the per-candidate JS loop otherwise (exact old path).
+ * A malformed native reply disables the native leg for this process and
+ * recomputes in JS. An injectable `impl` exists for equivalence tests —
+ * production callers pass nothing.
+ */
+export function batchCosineScores(
+  query: number[],
+  candidates: number[][],
+  impl?: BatchCosineFn | null,
+): number[] {
+  const batch = impl === undefined ? getNativeBatchCosine() : impl;
+  if (batch && batchElementCount(candidates) <= NATIVE_BATCH_MAX_ELEMENTS) {
+    try {
+      const scores = batch(query, candidates);
+      if (isWellFormedScores(scores, candidates.length)) return scores;
+    } catch {
+      // fall through to JS
+    }
+    if (impl === undefined) nativeBatchCosine = null;
+  }
+  return candidates.map((c) => cosineSimilarityJS(query, c));
+}
+
+/**
+ * Best (index, score) of `query` against `candidates` in one native call,
+ * or the identical JS strict-`>` scan (earliest wins ties, index 0 on an
+ * all-zero block). Empty input → { index: -1, score: 0 } on both paths.
+ */
+export function batchCosineArgmax(
+  query: number[],
+  candidates: number[][],
+  impl?: BatchCosineArgmaxFn | null,
+): BatchCosineArgmaxResult {
+  const argmax = impl === undefined ? getNativeBatchArgmax() : impl;
+  if (argmax && batchElementCount(candidates) <= NATIVE_BATCH_MAX_ELEMENTS) {
+    try {
+      const r = argmax(query, candidates);
+      if (
+        r &&
+        Number.isInteger(r.index) &&
+        Number.isFinite(r.score) &&
+        (candidates.length === 0 ? r.index === -1 : r.index >= 0 && r.index < candidates.length)
+      ) {
+        return { index: r.index, score: r.score };
+      }
+    } catch {
+      // fall through to JS
+    }
+    if (impl === undefined) nativeBatchArgmax = null;
+  }
+  let bestIndex = -1;
+  let bestScore = -Infinity;
+  for (let i = 0; i < candidates.length; i++) {
+    const s = cosineSimilarityJS(query, candidates[i]!);
+    if (s > bestScore) {
+      bestScore = s;
+      bestIndex = i;
+    }
+  }
+  return bestIndex === -1 ? { index: -1, score: 0 } : { index: bestIndex, score: bestScore };
+}
+
+/**
+ * Exponential decay `2^(-age/halfLife)` clamped to [0,1] for a timestamp
+ * block sharing one half-life. Native rayon batch when probed available,
+ * the JS formula otherwise. Semantics mirror freshness.calculateDecayScore
+ * (halfLife <= 0 → 1, future timestamps clamp via age ≥ 0).
+ */
+export function batchDecayScores(
+  timestamps: number[],
+  halfLifeMs: number,
+  now: number,
+  impl?: BatchDecayFn | null,
+): number[] {
+  const batch = impl === undefined ? getNativeBatchDecay() : impl;
+  if (batch) {
+    try {
+      const scores = batch(timestamps, halfLifeMs, now);
+      if (isWellFormedScores(scores, timestamps.length)) return scores;
+    } catch {
+      // fall through to JS
+    }
+    if (impl === undefined) nativeBatchDecay = null;
+  }
+  if (halfLifeMs <= 0) return timestamps.map(() => 1.0);
+  return timestamps.map((ts) => {
+    const age = Math.max(0, now - ts);
+    return Math.min(1.0, Math.max(0.0, Math.pow(0.5, age / halfLifeMs)));
+  });
 }
 
 // RustMemoryAddon
@@ -591,15 +854,24 @@ export class RustMemoryAddon {
       return scored.sort((a, b) => b.score - a.score).slice(0, limit);
     }
 
-    // Brute-force fallback (with optional sessionId filter)
-    const scored: SemanticSearchResult[] = [];
-
+    // Brute-force fallback (with optional sessionId filter). One native
+    // batch call scores the whole filtered block; batchCosineScores keeps
+    // the per-entry JS loop as its fallback, so scores/order are unchanged.
+    const filtered: VectorEntry[] = [];
     for (const entry of this.vectorIndex.values()) {
       if (options.sessionId && entry.sessionId !== options.sessionId) continue;
+      filtered.push(entry);
+    }
 
-      const score = this.cosineSimilarity(queryVector, entry.vector);
+    const scores = batchCosineScores(
+      queryVector,
+      filtered.map((e) => e.vector),
+    );
+    const scored: SemanticSearchResult[] = [];
+    for (let i = 0; i < filtered.length; i++) {
+      const score = scores[i] ?? 0;
       if (score >= minScore) {
-        scored.push({ entry, score });
+        scored.push({ entry: filtered[i]!, score });
       }
     }
 
@@ -610,21 +882,20 @@ export class RustMemoryAddon {
   batchSearchByVector(
     queryVectors: number[][],
     options: { limit?: number; minScore?: number; sessionId?: string } = {},
+    // Test seam only (see batchCosineScores); production callers omit it.
+    nativeImpl?: BatchCosineFn | null,
   ): SemanticSearchResult[][] {
-    // Use Rust batch_cosine_similarity for speed when no sessionId filter
-    if (
-      this.rustBindings?.batchCosineSimilarity &&
-      !options.sessionId &&
-      this.vectorIndex.size > 0
-    ) {
+    // One probed/validated native batch per query when no sessionId filter;
+    // a missing/malformed addon degrades to the JS loop inside
+    // batchCosineScores, and a sessionId filter keeps the old per-entry path.
+    if (!options.sessionId && this.vectorIndex.size > 0) {
       const limit = options.limit ?? 10;
       const minScore = options.minScore ?? 0.3;
       const allEntries = Array.from(this.vectorIndex.values());
       const candidateVectors = allEntries.map((e) => e.vector);
 
-      const batchCosine = this.rustBindings.batchCosineSimilarity;
       return queryVectors.map((qv) => {
-        const scores = batchCosine(qv, candidateVectors);
+        const scores = batchCosineScores(qv, candidateVectors, nativeImpl);
         const results: SemanticSearchResult[] = [];
         for (let i = 0; i < scores.length; i++) {
           const s = scores[i] ?? 0;

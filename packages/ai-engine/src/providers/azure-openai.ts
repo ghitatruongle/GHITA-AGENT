@@ -72,7 +72,7 @@ export class AzureOpenAIProvider extends BaseProvider {
           omitModel: true,
         }),
       ),
-      signal: options?.signal,
+      signal: this.getFetchSignal(options),
     });
 
     if (!response.ok) {
@@ -125,7 +125,7 @@ export class AzureOpenAIProvider extends BaseProvider {
           omitModel: true,
         }),
       ),
-      signal: options?.signal,
+      signal: this.getFetchSignal(options),
     });
 
     if (!response.ok) {

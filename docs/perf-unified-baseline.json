@@ -1,0 +1,50 @@
+{
+  "meta": {
+    "generatedAt": "2026-12-07T15:20:45.428Z",
+    "node": "v24.16.0",
+    "platform": "win32-x64",
+    "runs": 9,
+    "aggregate": "min",
+    "astFiles": 1000
+  },
+  "probes": {
+    "scanner": {
+      "label": "secret scan, 5 MB code",
+      "jsMs": 3.6387000000000285,
+      "nativeMs": 7.7561000000000035
+    },
+    "bm25.build": {
+      "label": "BM25 index build, 10k chunks",
+      "jsMs": 72.3003,
+      "nativeMs": 48.340799999999945
+    },
+    "bm25.query": {
+      "label": "BM25 query, 10k chunks",
+      "jsMs": 0.19070000000010623,
+      "nativeMs": 0.06760000000008404
+    },
+    "pagerank": {
+      "label": "PageRank, 20k nodes x 30 iters",
+      "jsMs": 5.092799999999897,
+      "nativeMs": 1.5164999999999509
+    },
+    "ast.parse": {
+      "label": "AST parse, 1000 TS files",
+      "jsMs": 255.57340000000022,
+      "nativeMs": 84.16209999999955
+    },
+    "cache.lru": {
+      "label": "LRU cache 20k get/set",
+      "jsMs": 16.950199999999313
+    },
+    "sse.decode": {
+      "label": "SSE decode 2k events",
+      "jsMs": 1.9947999999994863,
+      "nativeMs": 2.988299999999981
+    },
+    "hashcash": {
+      "label": "hashcash mint, 16 bits",
+      "jsMs": 19.952299999999923
+    }
+  }
+}

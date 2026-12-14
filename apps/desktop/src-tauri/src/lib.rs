@@ -20,6 +20,7 @@ use terminal::TerminalManager;
 
 // v1.1.1 Track 8: native LCS diff-stat (UI no longer stalls on big AI edits)
 mod diff;
+mod mobile_adb;
 
 // --- Server sidecar state ---
 struct ServerState {
@@ -68,6 +69,15 @@ pub fn command_is_blocked(command: &str) -> bool {
         || compact.contains("bcdedit")
         || compact.contains("reg delete hklm")
         || compact.contains("reg delete hkcu")
+        // Audit src-tauri #12 (defense-in-depth — the native approval dialog in
+        // execute_approved_command is the PRIMARY gate; a blocklist is inherently
+        // bypassable). Cover obvious variants the old list missed.
+        || compact.contains("rm -rf $home")
+        || compact.contains("rm -rf ${home}")
+        || compact.contains("rm -rf %userprofile%")
+        || compact.contains("del /f /s /q c:\\")
+        || compact.contains("del /f /s /q d:\\")
+        || compact.contains("remove-item -path c:\\")
 }
 
 pub fn clamp_command_timeout(timeout_ms: Option<u64>) -> u64 {
@@ -84,7 +94,22 @@ struct FsScopeState {
 }
 
 fn normalize_path(p: &Path) -> PathBuf {
-    let c = p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
+    // Audit src-tauri #9: canonicalize fails on Windows for verbatim-long paths
+    // (>260 chars without a \\?\ prefix); the old code fell back to the RAW path,
+    // so a symlink/junction pointing into a credential dir (.ssh) bypassed the
+    // secret-path guard. Retry with the \\?\ verbatim prefix (resolves long paths
+    // AND symlinks) before falling back to raw.
+    let c = p
+        .canonicalize()
+        .or_else(|_| {
+            #[cfg(windows)]
+            if p.is_absolute() {
+                let verbatim = PathBuf::from(format!(r"\\?\{}", p.display()));
+                return verbatim.canonicalize();
+            }
+            Err(std::io::Error::other("canonicalize failed"))
+        })
+        .unwrap_or_else(|_| p.to_path_buf());
     let s = c.to_string_lossy();
     match s.strip_prefix(r"\\?\") {
         Some(stripped) => PathBuf::from(stripped.to_string()),
@@ -122,6 +147,53 @@ pub fn is_within_root(child: &Path, root: &Path) -> bool {
     c == r || (c.starts_with(&r) && c[r.len()..].starts_with(['/', '\\']))
 }
 
+/// Directories whose contents are credential material for this machine or for
+/// other tools. Reads stay open by design (the editor must browse anywhere the
+/// user navigates), but directory listings here would enumerate secrets for a
+/// compromised renderer. The user can still open an individual file through an
+/// explicit browser action, which goes through the granted-scope path.
+const SECRET_BEARING_DIRS: &[&str] = &[
+    ".ssh",
+    ".aws",
+    ".gnupg",
+    ".azure",
+    ".kube",
+    ".docker",
+    ".config/gh",
+    ".config/ghita",
+    ".ghita",
+    "appdata/roaming/ghita",
+    "appdata/local/ghita",
+    // The app's REAL data dir uses the Tauri identifier `com.ghita.coding-agent`
+    // (tauri.conf.json:5), NOT `ghita` — without these the fs_read_* guards miss
+    // the app's own fs-scope.json / chat-sessions.json / plaintext api-config.json
+    // (keyring at lib.rs:1569 already uses com.ghita.coding-agent). audit #2.
+    "appdata/roaming/com.ghita.coding-agent",
+    "appdata/local/com.ghita.coding-agent",
+    ".config/com.ghita.coding-agent",
+    ".local/share/com.ghita.coding-agent",
+    ".local/share/keyrings",
+    "library/keychains",
+    "library/application support/ghita",
+    "library/application support/com.ghita.coding-agent",
+];
+
+/// True when `path` is (or sits inside) a secret-bearing directory.
+pub fn is_secret_bearing_path(path: &Path) -> bool {
+    let lowered = normalized_lower(path);
+    if lowered.is_empty() {
+        return false;
+    }
+    // Normalize separators so a single contains-check covers both platforms.
+    let slash = lowered.replace('\\', "/");
+    let slash = slash.trim_end_matches('/');
+    SECRET_BEARING_DIRS.iter().any(|dir| {
+        slash == *dir
+            || slash.ends_with(&format!("/{dir}"))
+            || slash.contains(&format!("/{dir}/"))
+    })
+}
+
 fn home_dir() -> Option<PathBuf> {
     std::env::var_os("USERPROFILE")
         .or_else(|| std::env::var_os("HOME"))
@@ -149,6 +221,51 @@ pub fn is_protected_system_path(path: &Path) -> bool {
         }
     }
     false
+}
+
+/// Write `contents` to `path` atomically: stage in a temp file in the SAME
+/// directory, flush it to disk, then rename over the destination (same-volume
+/// rename is atomic on Windows and POSIX). A crash mid-write therefore leaves
+/// either the complete old file or the complete new one — never a truncated
+/// JSON the loader would reject. On failure the temp file is removed on a
+/// best-effort basis and the destination is left untouched.
+fn write_file_atomic(path: &Path, contents: &str) -> Result<(), String> {
+    use std::io::Write as _;
+
+    let file_name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "state".to_string());
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let pid = std::process::id();
+    let tmp = path.with_file_name(format!(".{file_name}.tmp-{stamp}-{pid}"));
+
+    let stage = (|| -> Result<(), String> {
+        let mut f = fs::File::create(&tmp)
+            .map_err(|e| format!("Failed to create temp file {}: {e}", tmp.display()))?;
+        f.write_all(contents.as_bytes())
+            .map_err(|e| format!("Failed to write temp file {}: {e}", tmp.display()))?;
+        f.sync_all()
+            .map_err(|e| format!("Failed to flush temp file {}: {e}", tmp.display()))?;
+        drop(f);
+        // Same-directory rename: atomic on POSIX; on Windows it may refuse
+        // to replace an existing destination. The staged content is already
+        // fully written and flushed at this point, so if the rename fails
+        // while the destination exists, clear the old file and retry once.
+        let mut result = fs::rename(&tmp, path);
+        if result.is_err() && path.exists() {
+            let _ = fs::remove_file(path);
+            result = fs::rename(&tmp, path);
+        }
+        result.map_err(|e| format!("Failed to replace {}: {e}", path.display()))
+    })();
+    if stage.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    stage
 }
 
 fn load_fs_scope(app: &tauri::AppHandle) -> std::collections::HashSet<PathBuf> {
@@ -185,7 +302,8 @@ fn persist_fs_scope(
         .map(|p| p.to_string_lossy().into_owned())
         .collect();
     let json = serde_json::json!({ "roots": roots });
-    fs::write(file, json.to_string()).map_err(|e| format!("Failed to persist fs scope: {e}"))
+    write_file_atomic(&file, &json.to_string())
+        .map_err(|e| format!("Failed to persist fs scope: {e}"))
 }
 
 fn ensure_fs_scoped(scope: &tauri::State<'_, FsScopeState>, path: &Path) -> Result<(), String> {
@@ -302,8 +420,18 @@ fn decode_utf16_bytes(bytes: &[u8], little_endian: bool) -> String {
 
 /// List a directory using native std::fs.
 /// Entries are sorted directories-first, then case-insensitively by name.
+///
+/// Reads are open by design so the editor can browse wherever the user goes,
+/// but listings inside credential directories are refused: enumerating them
+/// hands a compromised renderer the exact filenames it would then try to read.
 #[tauri::command]
 fn fs_read_dir(path: String) -> Result<Vec<NativeFsEntry>, String> {
+    if is_secret_bearing_path(Path::new(&path)) {
+        return Err(
+            "Refusing to list a credential directory (.ssh, .aws, .gnupg, app data, …)."
+                .to_string(),
+        );
+    }
     let dir = std::fs::read_dir(&path).map_err(|e| format!("Failed to read directory: {e}"))?;
     let mut entries: Vec<NativeFsEntry> = Vec::new();
     for entry in dir.flatten() {
@@ -332,11 +460,21 @@ fn fs_read_dir(path: String) -> Result<Vec<NativeFsEntry>, String> {
 #[tauri::command]
 fn fs_read_text(path: String, max_bytes: Option<u64>) -> Result<NativeFsReadText, String> {
     use std::io::Read;
+    if is_secret_bearing_path(Path::new(&path)) {
+        return Err(
+            "Refusing to read a file inside a credential directory (.ssh, .aws, .gnupg, app data, …)."
+                .to_string(),
+        );
+    }
     let file = std::fs::File::open(&path).map_err(|e| format!("Failed to open file: {e}"))?;
     let metadata = file
         .metadata()
         .map_err(|e| format!("Failed to stat file: {e}"))?;
-    let limit = max_bytes.unwrap_or(5 * 1024 * 1024);
+    // Clamp max_bytes to a sane ceiling (64 MiB): a renderer passing u64::MAX
+    // would otherwise read the ENTIRE file into a Vec (OOM DoS). The 5 MiB
+    // default is unchanged; this only bounds the explicit upper end, and keeps
+    // `limit as usize` safe on 32-bit (64 MiB fits u32). (audit src-tauri #6)
+    let limit = max_bytes.unwrap_or(5 * 1024 * 1024).min(64 * 1024 * 1024);
     let is_truncated = metadata.len() > limit;
     // If the file is oversized we still read exactly `limit` bytes for preview,
     // but is_truncated tells the frontend the content is incomplete.
@@ -425,9 +563,17 @@ fn fs_write_text(
     Ok(())
 }
 
-/// Stat a file/dir with native std::fs.
+/// Stat a file/dir with native std::fs. Credential directories are refused,
+/// same guard as the read commands: even metadata (existence + size) inside
+/// `.ssh` / `.aws` / app-data helps an attacker map what is worth stealing.
 #[tauri::command]
 fn fs_metadata(path: String) -> Result<NativeFsMetadata, String> {
+    if is_secret_bearing_path(Path::new(&path)) {
+        return Err(
+            "Refusing to stat a path inside a credential directory (.ssh, .aws, .gnupg, app data, …)."
+                .to_string(),
+        );
+    }
     let m = std::fs::metadata(&path).map_err(|e| format!("Failed to stat path: {e}"))?;
     let modified_ms = m
         .modified()
@@ -502,9 +648,66 @@ fn fs_rename(
     std::fs::rename(&from, &to).map_err(|e| format!("Failed to rename: {e}"))
 }
 
+/// Temp `.bat` carrying an approved command so cmd.exe parses it NATIVELY.
+/// Rust's `Command::args` escapes each arg with msvcrt rules (`"` → `\"`), but
+/// `cmd.exe /c` re-parses with its own rules and does not understand `\"` — so a
+/// quote-bearing approved command (e.g. `dir "C:\Users"`) executed differently
+/// from what the dialog showed (audit src-tauri #5, approval-integrity). Writing
+/// the command into a `.bat` (prefixed `chcp 65001` so cmd reads it as UTF-8)
+/// bypasses Rust's escaping entirely. RAII: the file is deleted on drop
+/// (success, timeout, or error).
+///
+/// Runtime caveat: `chcp 65001` in a .bat has known Windows codepage quirks; a
+/// cmd.exe parity test (quote/backslash/caret/non-ASCII) is a required follow-up.
+/// ASCII commands — the common quoted case — are codepage-independent and correct
+/// regardless.
+struct TempBatGuard {
+    #[cfg(target_os = "windows")]
+    path: std::path::PathBuf,
+}
+
+#[cfg(target_os = "windows")]
+impl TempBatGuard {
+    fn create(command: &str) -> Result<Self, String> {
+        use std::io::Write;
+        static SEQ: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let mut path = std::env::temp_dir();
+        // pid + seq => unique even for concurrent approved commands.
+        path.push(format!("ghita-cmd-{}-{seq}.bat", std::process::id()));
+        let body = format!("@echo off\r\nchcp 65001 >nul\r\n{command}\r\n");
+        std::fs::File::create(&path)
+            .and_then(|mut f| f.write_all(body.as_bytes()))
+            .map_err(|e| format!("Failed to write temp cmd batch: {e}"))?;
+        Ok(Self { path })
+    }
+
+    fn bat_arg(&self) -> Option<&str> {
+        self.path.to_str()
+    }
+}
+
+#[cfg(target_os = "windows")]
+impl Drop for TempBatGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+impl TempBatGuard {
+    fn create(_command: &str) -> Result<Self, String> {
+        Err("temp .bat is Windows-only".to_string())
+    }
+    fn bat_arg(&self) -> Option<&str> {
+        None
+    }
+}
+
 #[tauri::command]
 async fn execute_approved_command(
     app: tauri::AppHandle,
+    scope: tauri::State<'_, FsScopeState>,
     command: String,
     shell: String,
     cwd: Option<String>,
@@ -520,8 +723,12 @@ async fn execute_approved_command(
     // Renderer state is not a trust boundary. Always obtain approval from a
     // native dialog instead of accepting a caller-controlled boolean over IPC.
     // Long commands show BOTH head and tail so nothing can hide past the cut.
-    let command_preview = if command.chars().count() > 2_000 {
-        let elided = command.chars().count() - 2_100;
+    // Elide only when there is genuinely more than the head(1500)+tail(600)
+    // window, and use saturating_sub: a command of 2001-2100 chars previously
+    // underflowed `count - 2_100` (panic in debug / huge number in release).
+    // (audit src-tauri #10)
+    let command_preview = if command.chars().count() > 2_100 {
+        let elided = command.chars().count().saturating_sub(2_100);
         format!(
             "{}\n\n…[{} characters elided]…\n\n{}",
             command.chars().take(1_500).collect::<String>(),
@@ -547,6 +754,28 @@ async fn execute_approved_command(
         return Err("Explicit user approval is required.".to_string());
     }
 
+    // Audit src-tauri #14: on Windows, bash/sh fall back to powershell.exe (an
+    // intentional fallback so a terminal always launches — audit-fix 3.5), but
+    // bash-specific syntax may not behave identically under powershell. Surface
+    // the substitution in the log instead of failing silently.
+    #[cfg(target_os = "windows")]
+    if matches!(shell.as_str(), "bash" | "sh") {
+        eprintln!(
+            "[GHITA] shell '{shell}' is unavailable on Windows — executing under powershell.exe; bash-specific syntax may behave differently."
+        );
+    }
+
+    // Audit src-tauri #5: for the cmd shell, write the approved command to a
+    // temp .bat so cmd.exe parses it natively (Rust's msvcrt argv-escaping does
+    // not match cmd /c re-parsing for quote-bearing commands). Best-effort: if
+    // the .bat cannot be written, cmd_bat is None → the branch below falls back
+    // to the previous direct invocation (no regression).
+    let cmd_bat = if shell == "cmd" {
+        TempBatGuard::create(command.as_str()).ok()
+    } else {
+        None
+    };
+
     let (program, args): (&str, Vec<&str>) = if cfg!(target_os = "windows") {
         match shell.as_str() {
             "powershell" | "bash" | "sh" => (
@@ -558,7 +787,15 @@ async fn execute_approved_command(
                     command.as_str(),
                 ],
             ),
-            "cmd" => ("cmd.exe", vec!["/d", "/s", "/c", command.as_str()]),
+            "cmd" => match cmd_bat.as_ref().and_then(|tb| tb.bat_arg()) {
+                // .bat path available → cmd.exe parses the command natively
+                // (fixes the approved≠executed quote mismatch). `/d` skips
+                // AutoRun; no `/s` needed since the command is in a file.
+                Some(bat) => ("cmd.exe", vec!["/d", "/c", bat]),
+                // .bat unavailable (creation failed / non-Windows) → previous
+                // direct invocation, so behaviour never regresses below status quo.
+                None => ("cmd.exe", vec!["/d", "/s", "/c", command.as_str()]),
+            },
             _ => return Err("Unsupported shell.".to_string()),
         }
     } else {
@@ -575,6 +812,13 @@ async fn execute_approved_command(
         .kill_on_drop(true)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    // Do not hand GHITA's environment (session token, provider keys) to a
+    // shell that runs agent-proposed commands. Only the variables a shell
+    // needs to operate are forwarded.
+    process.env_clear();
+    for (key, value) in pty_shell_environment() {
+        process.env(key, value);
+    }
     // Hide the console window on Windows so approved commands run in the
     // background without flashing a visible terminal (CREATE_NO_WINDOW).
     #[cfg(target_os = "windows")]
@@ -584,30 +828,150 @@ async fn execute_approved_command(
         process.as_std_mut().creation_flags(CREATE_NO_WINDOW);
     }
     if let Some(cwd) = cwd {
-        let directory = std::path::PathBuf::from(cwd);
+        let directory = std::path::PathBuf::from(&cwd);
         if !directory.is_dir() {
             return Err("Working directory does not exist or is not a directory.".to_string());
         }
+        // An agent-chosen cwd must stay inside a folder the user granted,
+        // otherwise a command could be steered to run from a credential
+        // directory where relative paths resolve to secrets.
+        ensure_fs_scoped(&scope, std::path::Path::new(&cwd))?;
         process.current_dir(directory);
     }
 
     let timeout_ms = clamp_command_timeout(timeout_ms);
-    let output = tokio::time::timeout(Duration::from_millis(timeout_ms), process.output())
-        .await
-        .map_err(|_| format!("Approved command timed out after {timeout_ms} ms."))?
-        .map_err(|e| format!("Failed to execute approved command: {e}"))?;
+    // Cap stdout/stderr so a chatty approved command (e.g. `type huge.log`)
+    // can't OOM the sidecar. Spawn, read both pipes CONCURRENTLY (tokio::join!
+    // — sequential reads deadlock when the child fills the other pipe), each
+    // limited to MAX_OUTPUT_BYTES with a truncation marker. kill_on_drop(true)
+    // is set, so the timeout dropping `child` reaps it. (audit src-tauri #7)
+    const MAX_OUTPUT_BYTES: usize = 10 * 1024 * 1024; // 10 MiB per stream
+    let exec = async {
+        let mut child = process
+            .spawn()
+            .map_err(|e| format!("Failed to execute approved command: {e}"))?;
+        // Audit src-tauri #11: attach the command's process tree to a per-command
+        // kill-on-close Job Object so a timeout (or normal end) reaps grandchildren
+        // too — kill_on_drop only kills the direct child. `_job_guard` drops when
+        // this block ends (return OR timeout-drop) → CloseHandle(job) → tree dies.
+        let _job_guard = child.id().map(attach_kill_on_close_job);
+        let out_pipe = child.stdout.take();
+        let err_pipe = child.stderr.take();
+        let ((mut out, out_trunc), (mut err, err_trunc)) = tokio::join!(
+            read_capped(out_pipe, MAX_OUTPUT_BYTES),
+            read_capped(err_pipe, MAX_OUTPUT_BYTES),
+        );
+        if out_trunc {
+            out.push_str("\n…[stdout truncated at 10 MiB]");
+        }
+        if err_trunc {
+            err.push_str("\n…[stderr truncated at 10 MiB]");
+        }
+        let status = child
+            .wait()
+            .await
+            .map_err(|e| format!("Failed to wait for approved command: {e}"))?;
+        Ok::<(String, String, Option<i32>, bool), String>((
+            out,
+            err,
+            status.code(),
+            status.success(),
+        ))
+    };
+    let (stdout, stderr, code, success) =
+        match tokio::time::timeout(Duration::from_millis(timeout_ms), exec).await {
+            Ok(r) => r?,
+            Err(_) => return Err(format!("Approved command timed out after {timeout_ms} ms.")),
+        };
 
     Ok(ApprovedCommandResult {
-        stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
-        stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
-        code: output.status.code(),
-        success: output.status.success(),
+        stdout,
+        stderr,
+        code,
+        success,
     })
 }
 
+/// Read a pipe to at most `max` bytes (+1 sentinel to detect truncation),
+/// returning (content, truncated). Caps approved-command output so a chatty
+/// command can't OOM the sidecar. (audit src-tauri #7)
+async fn read_capped<R>(pipe: Option<R>, max: usize) -> (String, bool)
+where
+    R: tokio::io::AsyncRead + Unpin,
+{
+    use tokio::io::AsyncReadExt;
+    match pipe {
+        Some(p) => {
+            let mut buf = Vec::new();
+            // take(max+1): read one byte past the cap so truncation is detectable.
+            let _ = p.take(max as u64 + 1).read_to_end(&mut buf).await;
+            let truncated = buf.len() > max;
+            if truncated {
+                buf.truncate(max);
+            }
+            (String::from_utf8_lossy(&buf).into_owned(), truncated)
+        }
+        None => (String::new(), false),
+    }
+}
+
+/// Environment a shell legitimately needs, mirrored from `crates/pty` so both
+/// spawn paths (interactive terminal and approved command) leak the same set.
+const SHELL_ENV_ALLOWLIST: &[&str] = &[
+    "HOME",
+    "USERPROFILE",
+    "USERNAME",
+    "USER",
+    "PATH",
+    "PATHEXT",
+    "SHELL",
+    "TERM",
+    "LANG",
+    "LC_ALL",
+    "TZ",
+    "TMPDIR",
+    "TEMP",
+    "TMP",
+    "SYSTEMROOT",
+    "SYSTEMDRIVE",
+    "WINDIR",
+    "COMSPEC",
+    "APPDATA",
+    "LOCALAPPDATA",
+    "PROGRAMDATA",
+    "PROGRAMFILES",
+    "PROGRAMFILES(X86)",
+    "COMMONPROGRAMFILES",
+    "HOMEDRIVE",
+    "HOMEPATH",
+    "OS",
+    "PROCESSOR_ARCHITECTURE",
+    "NUMBER_OF_PROCESSORS",
+];
+
+fn pty_shell_environment() -> Vec<(String, String)> {
+    SHELL_ENV_ALLOWLIST
+        .iter()
+        .filter_map(|key| std::env::var(key).ok().map(|v| ((*key).to_string(), v)))
+        .collect()
+}
+
+/// Hand the renderer the token it must present to the sidecar socket.
+///
+/// The token is the credential that authorises sidecar calls (including the
+/// `computer_use_invoke` relay), so it is only ever released to the `main`
+/// window. A future auxiliary window cannot silently become a second holder,
+/// and a compromised non-main surface cannot lift this codebase's session
+/// token out of the process by calling one command.
 #[tauri::command]
-fn get_session_token(state: tauri::State<'_, SecurityState>) -> String {
-    state.session_token.clone()
+fn get_session_token(
+    window: tauri::WebviewWindow,
+    state: tauri::State<'_, SecurityState>,
+) -> Result<String, String> {
+    if window.label() != "main" {
+        return Err("Session token is only available to the main window.".to_string());
+    }
+    Ok(state.session_token.clone())
 }
 
 pub fn generate_session_token() -> String {
@@ -629,25 +993,23 @@ pub fn generate_session_token() -> String {
 /// `bind()` succeeds on. If none are free we return an error rather
 /// than crashing.
 pub fn find_free_port(preferred: u16) -> std::io::Result<u16> {
+    // Audit src-tauri #17: saturating_add wrapped the candidate back to 65535
+    // near the port ceiling (retrying the same port + a wrong error range).
+    // Use checked_add (stop at overflow) and track the real last candidate.
+    let mut last = preferred;
     for offset in 0u16..32 {
-        let candidate = preferred.saturating_add(offset);
+        let Some(candidate) = preferred.checked_add(offset) else {
+            break;
+        };
         if std::net::TcpListener::bind(("127.0.0.1", candidate)).is_ok() {
             return Ok(candidate);
         }
+        last = candidate;
     }
     Err(std::io::Error::new(
         std::io::ErrorKind::AddrInUse,
-        format!(
-            "no free port in range {}-{}",
-            preferred,
-            preferred.saturating_add(31)
-        ),
+        format!("no free port in range {}-{}", preferred, last),
     ))
-}
-
-#[tauri::command]
-fn greet(name: &str) -> String {
-    format!("Hello, {}! Welcome to Ghita Agent.", name)
 }
 
 /// Put the sidecar process into a Windows Job Object with
@@ -698,12 +1060,79 @@ fn assign_kill_on_close_job(child: &std::process::Child) {
     }
 }
 
+/// RAII guard for a per-command kill-on-close Job Object (audit src-tauri #11).
+/// Holds the job handle as isize (a raw HANDLE isn't Sync); Drop closes it, which
+/// — with JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE — reaps EVERY process in the job
+/// (the approved command's direct child AND any grandchildren it spawned).
+#[cfg(target_os = "windows")]
+struct ProcessJobGuard(Option<isize>);
+
+#[cfg(target_os = "windows")]
+impl Drop for ProcessJobGuard {
+    fn drop(&mut self) {
+        if let Some(job) = self.0.take() {
+            unsafe {
+                windows_sys::Win32::Foundation::CloseHandle(job as windows_sys::Win32::Foundation::HANDLE);
+            }
+        }
+    }
+}
+
+/// Create a fresh kill-on-close Job Object and attach the just-spawned process
+/// (by pid). Best-effort: if CreateJobObject/OpenProcess/assign fails, returns an
+/// empty guard so behaviour degrades to the pre-#11 state (never panics). The
+/// caller holds the guard for the command's lifetime; dropping it (normal end or
+/// timeout) closes the job → the whole process tree is reaped.
+#[cfg(target_os = "windows")]
+fn attach_kill_on_close_job(pid: u32) -> ProcessJobGuard {
+    use windows_sys::Win32::Foundation::HANDLE;
+    use windows_sys::Win32::System::JobObjects::{
+        AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
+        SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+        JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+    };
+    use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_ALL_ACCESS};
+    if pid == 0 {
+        return ProcessJobGuard(None);
+    }
+    unsafe {
+        let job = CreateJobObjectW(std::ptr::null(), std::ptr::null()) as isize;
+        if job == 0 {
+            return ProcessJobGuard(None);
+        }
+        let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
+        info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        SetInformationJobObject(
+            job as HANDLE,
+            JobObjectExtendedLimitInformation,
+            &info as *const _ as *const core::ffi::c_void,
+            std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+        );
+        // PROCESS_ALL_ACCESS is deliberately broad: this is OUR just-spawned child
+        // (same user/integrity) and job assignment needs sufficient process access.
+        // If it fails (protected process), skip assignment → degrade to status quo.
+        let ph = OpenProcess(PROCESS_ALL_ACCESS, 0, pid) as isize;
+        if ph != 0 {
+            AssignProcessToJobObject(job as HANDLE, ph as HANDLE);
+            windows_sys::Win32::Foundation::CloseHandle(ph as HANDLE);
+        }
+        ProcessJobGuard(Some(job))
+    }
+}
+
+/// Non-Windows: job objects don't exist. Reaping grandchildren on timeout there
+/// needs process-group (setsid/killpg) handling — out of #11's Windows scope.
+#[cfg(not(target_os = "windows"))]
+struct ProcessJobGuard;
+#[cfg(not(target_os = "windows"))]
+fn attach_kill_on_close_job(_pid: u32) -> ProcessJobGuard {
+    ProcessJobGuard
+}
+
 /// Result of a bundled-node integrity check (audit fix M8).
 enum NodeIntegrity {
     /// `node.sha256` present and matched the binary.
     Ok,
-    /// No `node.sha256` manifest shipped — nothing to verify against.
-    NoManifest,
     /// Manifest present but the digest did NOT match.
     Mismatch,
 }
@@ -711,15 +1140,16 @@ enum NodeIntegrity {
 /// Verify a bundled `node` binary against a sibling `node.sha256` manifest.
 ///
 /// The manifest is a text file whose first whitespace-delimited token is the
-/// lowercase hex SHA-256 of the binary (the common `sha256sum` format). When no
-/// manifest is present we return `NoManifest` so packagers that do not ship one
-/// keep working; a present-but-wrong digest returns `Mismatch`.
+/// lowercase hex SHA-256 of the binary (the common `sha256sum` format).
+/// FAIL-CLOSED: a missing/unreadable manifest or a malformed digest is a
+/// `Mismatch` — the bundled binary is never executed unverified. Packaging
+/// must ship `node.sha256` next to `node.exe` (build-sidecar.mjs does).
 fn verify_bundled_node(node_path: &std::path::Path) -> NodeIntegrity {
     use sha2::{Digest, Sha256};
     let manifest_path = node_path.with_file_name("node.sha256");
     let expected = match fs::read_to_string(&manifest_path) {
         Ok(text) => text,
-        Err(_) => return NodeIntegrity::NoManifest,
+        Err(_) => return NodeIntegrity::Mismatch,
     };
     let expected_hex = expected
         .split_whitespace()
@@ -727,7 +1157,7 @@ fn verify_bundled_node(node_path: &std::path::Path) -> NodeIntegrity {
         .unwrap_or("")
         .to_lowercase();
     if expected_hex.len() != 64 {
-        return NodeIntegrity::NoManifest;
+        return NodeIntegrity::Mismatch;
     }
     let bytes = match fs::read(node_path) {
         Ok(b) => b,
@@ -744,6 +1174,54 @@ fn verify_bundled_node(node_path: &std::path::Path) -> NodeIntegrity {
         NodeIntegrity::Ok
     } else {
         NodeIntegrity::Mismatch
+    }
+}
+
+/// Verify the sidecar bundle (server.bundle.mjs) against its sibling
+/// `server.bundle.mjs.sha256` (audit src-tauri #19). The bundle runs with
+/// GHITA_SESSION_TOKEN, so a tampered copy must be refused. Manifest MISSING =
+/// dev/legacy bundle → warn but allow (packaged builds always ship it via
+/// build-sidecar.mjs); present + digest MISMATCH = tampered → Err (fail-closed).
+fn verify_bundled_script(script_path: &std::path::Path) -> Result<(), String> {
+    use sha2::{Digest, Sha256};
+    let manifest_path = script_path.with_file_name("server.bundle.mjs.sha256");
+    let expected_text = match fs::read_to_string(&manifest_path) {
+        Ok(t) => t,
+        Err(_) => {
+            eprintln!(
+                "[GHITA] sidecar bundle integrity manifest missing ({}) — skipping hash check (dev/legacy bundle)",
+                manifest_path.display()
+            );
+            return Ok(());
+        }
+    };
+    let expected_hex = expected_text
+        .split_whitespace()
+        .next()
+        .unwrap_or("")
+        .to_lowercase();
+    if expected_hex.len() != 64 {
+        return Err(format!(
+            "sidecar bundle integrity manifest malformed: {}",
+            manifest_path.display()
+        ));
+    }
+    let bytes =
+        fs::read(script_path).map_err(|e| format!("Failed to read sidecar bundle: {e}"))?;
+    let mut hasher = Sha256::new();
+    hasher.update(&bytes);
+    let actual_hex: String = hasher
+        .finalize()
+        .iter()
+        .map(|b| format!("{:02x}", b))
+        .collect();
+    if actual_hex == expected_hex {
+        Ok(())
+    } else {
+        Err(
+            "sidecar bundle integrity check FAILED — refusing to run a possibly-tampered server.bundle.mjs"
+                .to_string(),
+        )
     }
 }
 
@@ -895,13 +1373,13 @@ async fn start_server(
             .filter(|path| path.exists());
 
         // SECURITY (audit fix M8): before executing a bundled `node` runtime,
-        // verify its SHA-256 against an expected digest shipped as
-        // `node.sha256` next to it. If the manifest exists and does NOT match,
-        // refuse the bundled binary and fall back to the system `node` on PATH
-        // (which the OS trusts) rather than running a possibly-tampered file.
+        // verify its SHA-256 against the `node.sha256` shipped next to it.
+        // Fail-closed: a missing manifest or a wrong digest refuses the
+        // bundled binary and falls back to the system `node` on PATH (which
+        // the OS trusts) rather than running a possibly-tampered file.
         let bundled_node = match bundled_node {
             Some(path) => match verify_bundled_node(&path) {
-                NodeIntegrity::Ok | NodeIntegrity::NoManifest => Some(path),
+                NodeIntegrity::Ok => Some(path),
                 NodeIntegrity::Mismatch => {
                     eprintln!(
                         "[GHITA] Bundled node integrity check FAILED for {} \u{2014} falling back to system node",
@@ -919,6 +1397,10 @@ async fn start_server(
 
         let lan_config_path = data_dir.join("lan-enabled.txt");
         let lan_enabled = fs::read_to_string(&lan_config_path).unwrap_or_default().trim() == "true";
+
+        // Audit src-tauri #19: verify the sidecar bundle hash before running it
+        // with GHITA_SESSION_TOKEN (fail-closed on tamper; warn+allow on missing).
+        verify_bundled_script(&server_script)?;
 
         let mut command = std::process::Command::new(node_command);
         command
@@ -1048,22 +1530,6 @@ fn stop_server(state: tauri::State<'_, Mutex<ServerState>>) -> Result<String, St
     }
 }
 
-/// Get local IP addresses for LAN connection
-#[tauri::command]
-fn get_local_ips() -> Vec<String> {
-    let mut ips = Vec::new();
-    if let Ok(interfaces) = local_ip_address::list_afinet_netifas() {
-        for (_name, ip) in interfaces {
-            let ip_str = ip.to_string();
-            // Only include IPv4 non-loopback addresses
-            if !ip_str.starts_with("127.") && !ip_str.starts_with("::") && ip_str.contains('.') {
-                ips.push(ip_str);
-            }
-        }
-    }
-    ips
-}
-
 #[tauri::command]
 async fn get_server_status(
     state: tauri::State<'_, Mutex<ServerState>>,
@@ -1182,6 +1648,15 @@ fn run_grill_session(docs_path: String) -> Result<GrillSession, String> {
     if !path.is_dir() {
         return Err(format!("Docs path is not a directory: {}", docs_path));
     }
+    // Grill reads every .md under the given root, so the root itself must not
+    // be a credential directory (otherwise a walk of ~/.ssh turns private keys
+    // into excerpt text in the session payload).
+    if is_secret_bearing_path(&path) {
+        return Err(
+            "Refusing to grill a credential directory (.ssh, .aws, .gnupg, app data, …)."
+                .to_string(),
+        );
+    }
 
     // Collect .md/.mdx files (bounded to keep analysis responsive). A visited
     // set of canonicalized paths guards against symlink/junction cycles that
@@ -1211,14 +1686,35 @@ fn run_grill_session(docs_path: String) -> Result<GrillSession, String> {
                 }
                 let p = entry.path();
                 if p.is_dir() {
-                    collect_md(&p, files, visited, depth + 1);
+                    // Never descend into a credential directory either — the
+                    // root check alone would still walk `docs/.ssh` if a user
+                    // pointed the griller at a parent tree.
+                    if !is_secret_bearing_path(&p) {
+                        collect_md(&p, files, visited, depth + 1);
+                    }
                 } else if p
                     .extension()
                     .is_some_and(|e| e == "md" || e == "mdx" || e == "txt" || e == "markdown")
                 {
-                    if let Ok(content) = fs::read_to_string(&p) {
-                        let bounded: String = content.chars().take(MAX_BYTES_PER_FILE).collect();
-                        files.push((p, bounded));
+                    // Audit src-tauri #13: cap the READ itself (not read-then-
+                    // truncate) so a huge .md/.txt can't OOM the grill. 4× slack
+                    // covers worst-case UTF-8 (≤4 bytes/char) so a big file still
+                    // yields MAX_BYTES_PER_FILE chars.
+                    use std::io::Read as _;
+                    let bounded = std::fs::File::open(&p).and_then(|mut f| {
+                        let mut buf = Vec::new();
+                        f.by_ref()
+                            .take((MAX_BYTES_PER_FILE.saturating_mul(4)) as u64)
+                            .read_to_end(&mut buf)?;
+                        Ok::<String, std::io::Error>(
+                            String::from_utf8_lossy(&buf)
+                                .chars()
+                                .take(MAX_BYTES_PER_FILE)
+                                .collect(),
+                        )
+                    });
+                    if let Ok(content) = bounded {
+                        files.push((p, content));
                     }
                 }
             }
@@ -1491,9 +1987,27 @@ fn load_api_config(app: tauri::AppHandle) -> Result<serde_json::Value, String> {
     }
     let content = fs::read_to_string(&legacy_path).map_err(|e| e.to_string())?;
     let parsed = serde_json::from_str::<serde_json::Value>(&content).map_err(|e| e.to_string())?;
-    if let Ok(entry) = api_config_keyring_entry() {
-        if let Err(e) = entry.set_password(&content) {
-            eprintln!("[GHITA] Failed to migrate API keys to the credential vault: {e}");
+    match api_config_keyring_entry() {
+        Ok(entry) => match entry.set_password(&content) {
+            Ok(()) => {
+                // Vault now owns the keys: the plaintext copy is a liability,
+                // so remove it. Best-effort — a leftover file must not break
+                // startup, but the next save will retry the delete.
+                if let Err(e) = fs::remove_file(&legacy_path) {
+                    eprintln!("[GHITA] Failed to remove migrated plaintext key file: {e}");
+                }
+            }
+            Err(e) => {
+                eprintln!(
+                    "[GHITA] Failed to migrate API keys to the credential vault: {e} — leaving the plaintext file in place (owner-only permissions)."
+                );
+                // Tighten permissions even when the migration cannot complete.
+                let _ = write_private_file(&legacy_path, &content);
+            }
+        },
+        Err(e) => {
+            eprintln!("[GHITA] Credential vault unavailable: {e} — keeping plaintext file.");
+            let _ = write_private_file(&legacy_path, &content);
         }
     }
     Ok(parsed)
@@ -1523,16 +2037,44 @@ fn save_api_config(app: tauri::AppHandle, config: serde_json::Value) -> Result<(
                     "[GHITA] Credential vault unavailable ({e}) — falling back to file storage."
                 );
                 let file_path = api_config_path(&app)?;
-                fs::write(&file_path, &content)
+                write_private_file(&file_path, &content)
                     .map_err(|e2| format!("Failed to persist API keys (vault: {e}, file: {e2})"))
             }
         },
         Err(e) => {
             eprintln!("[GHITA] Credential vault unavailable ({e}) — falling back to file storage.");
             let file_path = api_config_path(&app)?;
-            fs::write(&file_path, &content)
+            write_private_file(&file_path, &content)
                 .map_err(|e2| format!("Failed to persist API keys (vault: {e}, file: {e2})"))
         }
+    }
+}
+
+/// Write a file that contains credentials with owner-only permissions.
+///
+/// The vault path is preferred, but when the OS keyring is unavailable the
+/// plaintext mirror must not be world-readable: on Unix that means mode 0600,
+/// on Windows the file inherits the user's AppData ACL (the directory is
+/// already per-user, so no extra ACL edit is needed).
+fn write_private_file(path: &std::path::Path, content: &str) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(path)?;
+        // Re-assert the mode: an existing file keeps its old permissions when
+        // opened with O_CREAT alone.
+        let _ = std::fs::set_permissions(path, std::os::unix::fs::PermissionsExt::from_mode(0o600));
+        file.write_all(content.as_bytes())
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::write(path, content)
     }
 }
 
@@ -1573,7 +2115,7 @@ fn load_chat_sessions(app: tauri::AppHandle) -> Result<serde_json::Value, String
 fn save_chat_sessions(app: tauri::AppHandle, payload: serde_json::Value) -> Result<(), String> {
     let path = chat_sessions_path(&app)?;
     let content = serde_json::to_string_pretty(&payload).map_err(|e| e.to_string())?;
-    fs::write(path, content).map_err(|e| e.to_string())
+    write_file_atomic(&path, &content)
 }
 
 #[tauri::command]
@@ -1613,11 +2155,6 @@ async fn get_proxy_status(
     }))
 }
 
-#[tauri::command]
-fn get_proxy_url(port: u16, path: String) -> Result<String, String> {
-    build_proxy_url(port, &path)
-}
-
 pub fn build_proxy_url(port: u16, path: &str) -> Result<String, String> {
     // Sanitize path to prevent URL injection.
     // The previous implementation only checked for `@`, `://`, and `\\`,
@@ -1644,30 +2181,6 @@ pub fn build_proxy_url(port: u16, path: &str) -> Result<String, String> {
 
 pub fn resolve_shell_for_platform(shell_type: &str) -> String {
     terminal::resolve_shell(shell_type)
-}
-
-// Sandbox commands — not yet implemented (Docker integration planned for v2.0)
-// These return structured JSON so the frontend can display a meaningful status
-// instead of silently failing or showing empty data.
-#[tauri::command]
-fn get_sandbox_containers() -> Result<Vec<serde_json::Value>, String> {
-    // TODO(v2.0): Implement Docker sandbox integration
-    Ok(Vec::new())
-}
-
-#[tauri::command]
-fn get_sandbox_summary() -> Result<serde_json::Value, String> {
-    Ok(serde_json::json!({
-        "status": "not_ready",
-        "message": "Docker sandbox not configured. Coming in v2.0.",
-        "containers": 0,
-        "ready": false,
-    }))
-}
-
-#[tauri::command]
-fn get_sandbox_logs() -> Result<String, String> {
-    Ok("Sandbox not available. Configure Docker to enable sandbox execution.".to_string())
 }
 
 /// Graceful cleanup of all child processes and resources before the app exits.
@@ -1751,14 +2264,12 @@ pub fn run(headless: bool) {
         .manage(ComputerUseState::new())
         .manage(TerminalManager::new())
         .invoke_handler(tauri::generate_handler![
-            greet,
             get_session_token,
             execute_approved_command,
             check_update,
             start_server,
             stop_server,
             get_server_status,
-            get_local_ips,
             load_api_config,
             save_api_config,
             get_lan_enabled,
@@ -1768,10 +2279,6 @@ pub fn run(headless: bool) {
             start_proxy,
             stop_proxy,
             get_proxy_status,
-            get_proxy_url,
-            get_sandbox_containers,
-            get_sandbox_summary,
-            get_sandbox_logs,
             // Phase 1: Native computer-use (Rust screenshot + input + resize)
             computer_use::computer_screenshot,
             computer_use::computer_get_screen_size,
@@ -1780,17 +2287,11 @@ pub fn run(headless: bool) {
             computer_use::computer_type_text,
             computer_use::computer_press_key,
             computer_use::computer_health_check,
-            // T9.7: Window operations (move/focus/minimize/waitFor)
-            computer_use::computer_window_move,
-            computer_use::computer_window_focus,
-            computer_use::computer_window_minimize,
-            computer_use::computer_window_wait_for,
             // Phase 2: Native PTY terminal (Rust)
             terminal::terminal_create,
             terminal::terminal_write,
             terminal::terminal_resize,
             terminal::terminal_kill,
-            terminal::terminal_list,
             // DocsGriller
             run_grill_session,
             // v1.1.1 Track 8: native LCS diff-stat (async, off main thread)
@@ -1805,6 +2306,11 @@ pub fn run(headless: bool) {
             fs_rename,
             fs_request_access,
             fs_scope_list,
+            // Mobile ADB bridge — the renderer has always invoked these; the
+            // Rust side was missing, so every device tap failed silently.
+            mobile_adb::mobile_adb_list_devices,
+            mobile_adb::mobile_adb_screenshot,
+            mobile_adb::mobile_adb_tap,
         ])
         .setup(move |app| {
             // Restore persisted filesystem-scope grants before anything else.
@@ -2034,5 +2540,59 @@ mod security_tests {
             !is_within_root(&sneaky, &root) || sneaky == root,
             "traversal must not silently stay inside the root"
         );
+    }
+
+    // --- Atomic state writes (T1-M13) ---
+    // `persist_fs_scope` / `save_chat_sessions` are Tauri commands (need an
+    // AppHandle), so they have no direct harness; the shared
+    // `write_file_atomic` helper they both delegate to is tested here.
+
+    #[test]
+    fn atomic_write_replaces_content_and_leaves_no_temp() {
+        let dir = std::env::temp_dir().join(format!(
+            "ghita-atomic-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        fs::create_dir_all(&dir).expect("create test dir");
+        let target = dir.join("chat-sessions.json");
+
+        // First write (no pre-existing destination).
+        write_file_atomic(&target, "{\"v\":1}").expect("first atomic write");
+        assert_eq!(fs::read_to_string(&target).expect("read"), "{\"v\":1}");
+
+        // Second write replaces it completely (old content never torn).
+        write_file_atomic(&target, "{\"v\":2,\"sessions\":[]}").expect("second atomic write");
+        assert_eq!(
+            fs::read_to_string(&target).expect("read"),
+            "{\"v\":2,\"sessions\":[]}"
+        );
+
+        // No staged temp files left behind in the directory.
+        let leftovers: Vec<_> = fs::read_dir(&dir)
+            .expect("read_dir")
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.contains(".tmp-"))
+            .collect();
+        assert!(leftovers.is_empty(), "staged temp files leaked: {leftovers:?}");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn atomic_write_failure_preserves_existing_file() {
+        // Destination inside a non-existent directory: staging fails and the
+        // error must surface (not be swallowed), with nothing half-written.
+        let missing = std::env::temp_dir()
+            .join(format!("ghita-atomic-missing-{}", std::process::id()))
+            .join("nested")
+            .join("state.json");
+        let result = write_file_atomic(&missing, "{}");
+        assert!(result.is_err(), "expected staging failure, got Ok");
+        assert!(!missing.exists(), "destination must not appear on failure");
     }
 }

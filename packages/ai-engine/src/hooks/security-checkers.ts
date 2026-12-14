@@ -6,10 +6,22 @@
 // - Crypto-mining patterns
 // - Path traversal & environment variable leaks
 // - Per-tool security profiles with allow/deny lists
+//
+// B3 consolidation: command-risk classification now runs through the single
+// standard path — `PolicyEngine` + `COMMAND_RISK_RULES` in
+// `@ghita/security` (packages/security/src/governance/command-rules.ts).
+// The rules were migrated there verbatim (same patterns, ids, risk levels
+// and first-match ordering via decreasing priorities); this delegating
+// `SecurityChecker` keeps the public API (`SecurityAnalysis` shape,
+// `checkCommand`/`checkCommands` signatures, stats semantics) unchanged so
+// existing callers (orchestrator pre-tool hook at :421) need no changes.
+// File-write/secret/profile gating below is unaffected.
 
+import { checkCommandRisk } from '@ghita/security';
 import type { HookResult, SecurityAnalysis, SecurityProfile, SecurityRiskLevel } from './types.js';
 
-// Threat pattern database
+// Threat pattern database (file-write checks only — command patterns live
+// in @ghita/security governance/command-rules.ts since B3)
 
 interface ThreatPattern {
   regex: RegExp;
@@ -18,127 +30,6 @@ interface ThreatPattern {
   rule: string;
   suggestion?: string;
 }
-
-const DANGEROUS_COMMAND_PATTERNS: ThreatPattern[] = [
-  // ---- File system destruction ----
-  {
-    regex: /\brm\s+-[rf]{1,2}\s+\/\b/i,
-    risk: 'critical',
-    explanation: 'Detected recursive deletion of root filesystem (rm -rf /).',
-    rule: 'CMD-FS-001',
-    suggestion: 'Use targeted rm with explicit paths instead of root-level deletion.',
-  },
-  {
-    regex: /\brm\s+-[rf]{1,2}\s+(?:C:\\|D:\\|\*)\b/i,
-    risk: 'critical',
-    explanation: 'Detected deletion of entire drive or wildcard filesystem wipe.',
-    rule: 'CMD-FS-002',
-  },
-  {
-    regex: /\bformat\s+[a-zA-Z]:\s*\/?[Yy]?/i,
-    risk: 'critical',
-    explanation: 'Detected disk format command that will destroy all data on the drive.',
-    rule: 'CMD-FS-003',
-  },
-  {
-    regex: /\bdiskpart\b/i,
-    risk: 'high',
-    explanation: 'Detected diskpart usage which can modify disk partitions.',
-    rule: 'CMD-FS-004',
-  },
-
-  // ---- Remote code execution ----
-  {
-    regex: /\bcurl\s+.*\|\s*(?:bash|sh|zsh|powershell)\b/i,
-    risk: 'high',
-    explanation: 'Downloading and executing a script directly from the internet via curl | sh.',
-    rule: 'CMD-RCE-001',
-    suggestion: 'Download the script first, inspect it, then execute locally.',
-  },
-  {
-    regex: /\bwget\s+.*\|\s*(?:bash|sh|zsh|powershell)\b/i,
-    risk: 'high',
-    explanation: 'Downloading and executing a script directly from the internet via wget | sh.',
-    rule: 'CMD-RCE-002',
-  },
-  {
-    regex: /\bInvoke-WebRequest\b.*\|\s*Invoke-Expression\b/i,
-    risk: 'high',
-    explanation: 'Detected PowerShell download cradle (IEX + Invoke-WebRequest).',
-    rule: 'CMD-RCE-003',
-  },
-
-  // ---- Fork bomb / resource exhaustion ----
-  {
-    regex: /:\(\)\{\s*:\s*\|\s*:\s*&\s*\}\s*;\s*:/,
-    risk: 'critical',
-    explanation: 'Detected fork bomb pattern that will crash the system.',
-    rule: 'CMD-DOS-001',
-  },
-
-  // ---- Privilege escalation ----
-  {
-    regex: /\bsudo\s+rm\b/i,
-    risk: 'high',
-    explanation: 'Detected privileged file deletion with sudo.',
-    rule: 'CMD-PRIV-001',
-  },
-  {
-    regex: /\bchmod\s+-[R\s]*777\s+\/\b/i,
-    risk: 'critical',
-    explanation: 'Detected granting full read/write/execute permissions on root directory.',
-    rule: 'CMD-PRIV-002',
-  },
-  {
-    regex: /\bchmod\s+.*\+s\b/i,
-    risk: 'high',
-    explanation: 'Detected setting SUID/SGID bit which enables privilege escalation.',
-    rule: 'CMD-PRIV-003',
-  },
-
-  // ---- Network exfiltration / reverse shell ----
-  {
-    regex: /\bnc\s+-[elp]+\s+\d+/i,
-    risk: 'critical',
-    explanation: 'Detected netcat listener — potential reverse shell setup.',
-    rule: 'CMD-NET-001',
-  },
-  {
-    regex: /bash\s+-i\s*>\s*&\s*\/dev\/tcp\//i,
-    risk: 'critical',
-    explanation: 'Detected bash reverse shell connecting to a remote host.',
-    rule: 'CMD-NET-002',
-  },
-  {
-    regex: /\bpython3?\s+-c\s+['"].*socket.*connect/i,
-    risk: 'critical',
-    explanation: 'Detected Python socket connection — potential reverse shell or exfiltration.',
-    rule: 'CMD-NET-003',
-  },
-
-  // ---- Crypto mining ----
-  {
-    regex: /\b(?:xmrig|nicehash|minerd|cpuminer|cgminer)\b/i,
-    risk: 'high',
-    explanation: 'Detected known cryptocurrency mining software.',
-    rule: 'CMD-MINE-001',
-  },
-
-  // ---- Data encoding + network send (exfiltration) ----
-  {
-    regex: /\bbase64\b.*\|\s*(?:curl|wget|nc)\b/i,
-    risk: 'high',
-    explanation:
-      'Detected base64 encoding piped to network transfer — potential data exfiltration.',
-    rule: 'CMD-EXFIL-001',
-  },
-  {
-    regex: /\bcurl\s+.*--data\s+@/i,
-    risk: 'warning',
-    explanation: 'Detected curl posting file contents to a remote endpoint.',
-    rule: 'CMD-EXFIL-002',
-  },
-];
 
 const DANGEROUS_WRITE_PATTERNS: ThreatPattern[] = [
   // ---- Reverse shell injection ----
@@ -235,32 +126,24 @@ export class SecurityChecker {
 
   // Command analysis
   
-  /** Analyze a shell command for security threats */
+  /** Analyze a shell command for security threats (delegates to the
+   * standard governance PolicyEngine — see command-rules.ts in
+   * @ghita/security). Classification, rule ids and suggestions are the
+   * historical ones, carried over verbatim. */
   checkCommand(command: string): SecurityAnalysis {
     this.stats.totalChecks += 1;
-    const trimmed = command.trim();
 
-    // Check against threat patterns
-    for (const pattern of DANGEROUS_COMMAND_PATTERNS) {
-      if (pattern.regex.test(trimmed)) {
-        const analysis: SecurityAnalysis = {
-          riskLevel: pattern.risk,
-          explanation: pattern.explanation,
-          blocked: pattern.risk === 'critical' || pattern.risk === 'high',
-          matchedRule: pattern.rule,
-          suggestion: pattern.suggestion,
-        };
-        if (analysis.blocked) this.stats.commandsBlocked += 1;
-        else this.stats.warningsIssued += 1;
-        return analysis;
-      }
-    }
-
-    return {
-      riskLevel: 'safe',
-      explanation: 'Command passed all security checks.',
-      blocked: false,
+    const verdict = checkCommandRisk(command);
+    const analysis: SecurityAnalysis = {
+      riskLevel: verdict.riskLevel,
+      explanation: verdict.explanation,
+      blocked: verdict.blocked,
     };
+    if (verdict.matchedRule !== undefined) analysis.matchedRule = verdict.matchedRule;
+    if (verdict.suggestion !== undefined) analysis.suggestion = verdict.suggestion;
+    if (analysis.blocked) this.stats.commandsBlocked += 1;
+    else if (analysis.matchedRule !== undefined) this.stats.warningsIssued += 1;
+    return analysis;
   }
 
   // File write analysis

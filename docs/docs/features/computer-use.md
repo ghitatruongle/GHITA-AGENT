@@ -135,8 +135,6 @@ await invoke('terminal_resize', { id: 'term_1', cols: 200, rows: 50 });
 // Kill session
 await invoke('terminal_kill', { id: 'term_1' });
 
-// List active sessions
-const sessions = await invoke('terminal_list');
 ```
 
 ### Events

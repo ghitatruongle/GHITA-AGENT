@@ -90,7 +90,11 @@ impl Hunk {
             Hunk::UpdateFile { path, .. } => path,
             Hunk::AddFile { .. } | Hunk::DeleteFile { .. } => self.path(),
         };
-        cwd.join(&path.to_string_lossy())
+        // Lexical containment: the hunk target must stay at or below `cwd`.
+        // Absolute paths, Windows drive- or root-relative paths, and `..`
+        // chains that escape `cwd` are rejected here so the caller aborts
+        // before touching the filesystem.
+        cwd.join_descendant(&path.to_string_lossy())
     }
 
     /// Returns the path affected by this hunk, using the move destination for rename hunks.
@@ -451,6 +455,9 @@ fn test_parse_patch_preserves_end_of_file_marker() {
     );
 }
 
+// Parsing is cwd-agnostic: absolute hunk paths are preserved verbatim here.
+// Containment against the working directory is enforced later by
+// `Hunk::resolve_path` (see `test_hunk_resolve_path_*` below).
 #[test]
 fn test_parse_patch_accepts_relative_and_absolute_hunk_paths() {
     let dir = tempfile::tempdir().unwrap();
@@ -498,13 +505,9 @@ fn test_parse_patch_accepts_relative_and_absolute_hunk_paths() {
 }
 
 #[test]
-fn test_hunk_resolve_path_accepts_relative_and_absolute_paths() {
+fn test_hunk_resolve_path_accepts_relative_descendant_paths() {
     let cwd_dir = tempfile::tempdir().unwrap();
     let cwd = PathUri::from_host_native_path(cwd_dir.path()).unwrap();
-    let absolute_dir = tempfile::tempdir().unwrap();
-    let absolute_add = absolute_dir.path().join("absolute-add.py").abs();
-    let absolute_delete = absolute_dir.path().join("absolute-delete.py").abs();
-    let absolute_update = absolute_dir.path().join("absolute-update.py").abs();
 
     for (hunk, expected_path) in [
         (
@@ -528,29 +531,117 @@ fn test_hunk_resolve_path_accepts_relative_and_absolute_paths() {
             },
             cwd.join("relative-update.py").unwrap(),
         ),
+        // Nested relative paths stay descendants of cwd.
         (
             AddFile {
-                path: absolute_add.to_path_buf(),
+                path: PathBuf::from("sub/dir/nested-add.py"),
                 contents: String::new(),
             },
-            PathUri::from_abs_path(&absolute_add),
+            cwd.join("sub/dir/nested-add.py").unwrap(),
         ),
+        // `a/../b` normalizes lexically back inside cwd, so it is accepted
+        // and resolves to the same target as `b`.
         (
             DeleteFile {
-                path: absolute_delete.to_path_buf(),
+                path: PathBuf::from("a/../b.py"),
             },
-            PathUri::from_abs_path(&absolute_delete),
+            cwd.join("b.py").unwrap(),
         ),
         (
             UpdateFile {
-                path: absolute_update.to_path_buf(),
+                path: PathBuf::from("a/../b.py"),
                 move_path: None,
                 chunks: Vec::new(),
             },
-            PathUri::from_abs_path(&absolute_update),
+            cwd.join("b.py").unwrap(),
         ),
     ] {
         assert_eq!(hunk.resolve_path(&cwd), Ok(expected_path));
+    }
+}
+
+#[test]
+fn test_hunk_resolve_path_rejects_paths_escaping_cwd() {
+    let cwd_dir = tempfile::tempdir().unwrap();
+    let cwd = PathUri::from_host_native_path(cwd_dir.path()).unwrap();
+    let other_dir = tempfile::tempdir().unwrap();
+    // An absolute path outside cwd (previously accepted via `PathUri::join`).
+    let absolute_outside = other_dir.path().join("outside.py").abs();
+
+    let mut rejected: Vec<Hunk> = vec![
+        // Absolute paths must not replace the cwd base.
+        AddFile {
+            path: absolute_outside.to_path_buf(),
+            contents: String::new(),
+        },
+        DeleteFile {
+            path: absolute_outside.to_path_buf(),
+        },
+        UpdateFile {
+            path: absolute_outside.to_path_buf(),
+            move_path: None,
+            chunks: Vec::new(),
+        },
+        // `../` climbs out of cwd.
+        AddFile {
+            path: PathBuf::from("../escape.py"),
+            contents: String::new(),
+        },
+        DeleteFile {
+            path: PathBuf::from("../escape.py"),
+        },
+        UpdateFile {
+            path: PathBuf::from("../escape.py"),
+            move_path: None,
+            chunks: Vec::new(),
+        },
+        // `a/../../b` climbs out even though it starts below cwd.
+        AddFile {
+            path: PathBuf::from("a/../../b.py"),
+            contents: String::new(),
+        },
+        DeleteFile {
+            path: PathBuf::from("a/../../b.py"),
+        },
+        UpdateFile {
+            path: PathBuf::from("a/../../b.py"),
+            move_path: None,
+            chunks: Vec::new(),
+        },
+        // A bare `..` resolves to the parent of cwd, not a descendant of it.
+        DeleteFile {
+            path: PathBuf::from(".."),
+        },
+    ];
+    // On Windows a backslash-separated traversal must be rejected too.
+    #[cfg(windows)]
+    rejected.push(DeleteFile {
+        path: PathBuf::from("..\\escape.py"),
+    });
+    // On Windows, drive-qualified and root-relative paths are not descendants
+    // of cwd; `join_descendant` rejects every segment containing `:`.
+    #[cfg(windows)]
+    for drive_relative in [r"C:escape.py", r"C:\escape.py", r"C:/escape.py"] {
+        rejected.push(AddFile {
+            path: PathBuf::from(drive_relative),
+            contents: String::new(),
+        });
+    }
+    #[cfg(windows)]
+    rejected.push(DeleteFile {
+        path: PathBuf::from(r"\escape.py"),
+    });
+
+    for hunk in rejected {
+        let raw = hunk
+            .path()
+            .to_string_lossy()
+            .into_owned();
+        assert_eq!(
+            hunk.resolve_path(&cwd),
+            Err(PathUriParseError::JoinPathMustBeDescendant(raw)),
+            "hunk path must be rejected as escaping cwd",
+        );
     }
 }
 

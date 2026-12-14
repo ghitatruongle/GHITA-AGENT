@@ -2,6 +2,28 @@ import * as fs from 'fs';
 import * as path from 'path';
 import { execFileSync } from 'child_process';
 
+// ── Relationship to the Rust grill implementation (read before dedup work) ──
+// This TypeScript engine is the canonical NODE-side implementation of the
+// Socratic docs interview. It is exposed as the `/grill-me` slash command via
+// src/commands/builtins.ts and re-exported from src/node.ts (@ghita/skills
+// public API). The desktop dashboard does NOT use it: DashboardView embeds
+// DocsGrillerDashboard.tsx, which invokes the separate Rust heuristic
+// `run_grill_session` (apps/desktop/src-tauri/src/lib.rs) through Tauri.
+//
+// The two engines share the 256 KiB per-file bound but are deliberately
+// different algorithms (TF-vector similarity + doc/code cross-referencing
+// here; heading-topic + decision-marker heuristics in Rust) and different
+// runtime contexts (Node fs/child_process vs Tauri backend) — neither is a
+// drop-in replacement for the other, so do not delete or redirect either
+// path without an explicit consolidation decision.
+//
+// OUTPUT CONTRACT: the TS GrillSession shape must remain a superset of the
+// Rust serde payload the dashboard consumes (id, timestamp, docsPath,
+// docsScanned, questions[], contradictions[], userAnswers, designDecisions).
+// That contract is locked by tests/docsGriller-parity.test.ts — if you change
+// src/engineering/types.ts or the Rust structs in lib.rs, update both sides
+// and that test together.
+
 // ── Re-export types & utils ────────────────────────────────────────────────
 export type {
   DocSection,

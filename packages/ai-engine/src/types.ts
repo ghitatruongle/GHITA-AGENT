@@ -115,6 +115,8 @@ export interface ProviderConfig {
   providerName?: string;
   /** v0.4.9 A5: Azure OpenAI API version (e.g. '2024-06-01'). */
   apiVersion?: string;
+  /** Per-request fetch timeout in milliseconds (T2-H5). When unset, providers fall back to DEFAULT_PROVIDER_TIMEOUT_MS (60s) unless the caller passes its own AbortSignal. */
+  timeoutMs?: number;
 }
 
 // --- MCP Config ---

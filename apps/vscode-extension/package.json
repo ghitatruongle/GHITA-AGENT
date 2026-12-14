@@ -1,6 +1,6 @@
 {
   "name": "@ghita/vscode-extension",
-  "version": "0.0.2-alpha",
+  "version": "0.0.2-beta",
   "private": true,
   "description": "VS Code Sidecar Extension for Ghita Agent",
   "publisher": "ghita",

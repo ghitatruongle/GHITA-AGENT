@@ -32,6 +32,7 @@
     "@ghita/code-graph",
     "@ghita/communication",
     "@ghita/computer-use",
+    "@ghita/i18n",
     "@ghita/memory",
     "@ghita/security",
     "@ghita/shared",

@@ -11,22 +11,17 @@
     "packages/communication",
     "packages/shared",
     "packages/browser-control",
-    "packages/voice",
     "packages/monitoring",
     "packages/quotas",
     "packages/marketplace",
     "packages/notification",
     "packages/code-graph",
-    "packages/gui",
-    "packages/i18n",
-    "packages/a11y",
-    "packages/migration",
-    "packages/integration",
-    "packages/relay-server",
-    "packages/mobile-companion"
+    "packages/i18n"
   ],
   "out": "docs/docs/api",
-  "plugin": ["typedoc-plugin-markdown"],
+  "plugin": [
+    "typedoc-plugin-markdown"
+  ],
   "useCodeBlocks": true,
   "useHTMLEncodedBrackets": true,
   "customAnchorsFormat": "squareBracket",
@@ -36,7 +31,16 @@
   "excludePrivate": true,
   "excludeInternal": true,
   "categorizeByGroup": true,
-  "categoryOrder": ["Core", "Providers", "Router", "Tools", "Cost", "Hooks", "MCP", "*"],
+  "categoryOrder": [
+    "Core",
+    "Providers",
+    "Router",
+    "Tools",
+    "Cost",
+    "Hooks",
+    "MCP",
+    "*"
+  ],
   "visibilityFilters": {
     "protected": false,
     "private": false,

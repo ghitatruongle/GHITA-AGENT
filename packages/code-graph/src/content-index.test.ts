@@ -156,6 +156,87 @@ describe('ContentAddressedIndex', () => {
     expect(index.getFilesByTag('tag:release')).not.toContain(path.resolve(filePath));
   });
 
+  it('evicts oldest entries past the entry cap and still serves them from SQLite', async () => {
+    const index = new ContentAddressedIndex({ store, maxMemoryCacheEntries: 3 });
+    const contents: string[] = [];
+    for (let i = 0; i < 5; i++) {
+      const content = `export function capped_${i}() { return ${i}; }`;
+      contents.push(content);
+      const fp = path.join(tmpDir, `capped_${i}.ts`);
+      fs.writeFileSync(fp, content, 'utf-8');
+      await index.compute(fp, { content });
+    }
+
+    // RAM holds only the 3 most recent entries; SQLite keeps all 5.
+    expect(index.getStats().cachedEntries).toBe(3);
+
+    index.resetStats();
+    // Oldest entry was evicted from RAM but must still return correct
+    // results via the SQLite path (counted as a hit from the store).
+    const oldest = await index.compute(path.join(tmpDir, 'capped_0.ts'), {
+      content: contents[0],
+    });
+    expect(oldest.nodes.length).toBeGreaterThan(0);
+    expect(index.getStats().hits).toBe(1);
+
+    // Newest entry is still RAM-resident.
+    const before = index.getStats();
+    await index.compute(path.join(tmpDir, 'capped_4.ts'), { content: contents[4] });
+    const after = index.getStats();
+    expect(after.hits).toBe(before.hits + 1);
+    expect(after.misses).toBe(before.misses);
+  });
+
+  it('evicts by estimated bytes when entries exceed the byte cap', async () => {
+    // One small file + several near-cap files: only the tail fits.
+    const index = new ContentAddressedIndex({ store, maxMemoryCacheBytes: 4_096 });
+    const small = 'export function tiny() { return 1; }';
+    fs.writeFileSync(path.join(tmpDir, 'tiny.ts'), small, 'utf-8');
+    await index.compute(path.join(tmpDir, 'tiny.ts'), { content: small });
+
+    // One entry whose excerpt list alone busts the cap must not be retained
+    // (and inserting it must not error or leak the accounting).
+    const huge =
+      'export function hugeFn() {\n' +
+      Array.from({ length: 400 }, (_, i) => `  const v${i} = "value number ${i} padding padding";`).join('\n') +
+      '\n  return v0;\n}\n';
+    fs.writeFileSync(path.join(tmpDir, 'huge.ts'), huge, 'utf-8');
+    await index.compute(path.join(tmpDir, 'huge.ts'), { content: huge });
+
+    const stats = index.getStats();
+    expect(stats.memoryCacheBytes).toBeLessThanOrEqual(4_096);
+    expect(stats.cachedEntries).toBeLessThanOrEqual(1);
+
+    // The evicted huge file still recomputes correctly from SQLite/parse.
+    const again = await index.compute(path.join(tmpDir, 'huge.ts'), { content: huge });
+    void again;
+    expect(again.nodes.length).toBeGreaterThan(0);
+  });
+
+  it('refreshes LRU recency on hit so hot entries survive eviction', async () => {
+    const index = new ContentAddressedIndex({ store, maxMemoryCacheEntries: 2 });
+    const mk = (name: string, v: number) => `export function ${name}() { return ${v}; }`;
+    const a = mk('hot_a', 1);
+    const b = mk('hot_b', 2);
+    const c = mk('hot_c', 3);
+
+    for (const [f, content] of [['a', a], ['b', b], ['c', c]] as const) {
+      fs.writeFileSync(path.join(tmpDir, `${f}.ts`), content, 'utf-8');
+    }
+    await index.compute(path.join(tmpDir, 'a.ts'), { content: a });
+    await index.compute(path.join(tmpDir, 'b.ts'), { content: b });
+    // Touch A so B becomes the LRU victim when C arrives.
+    await index.compute(path.join(tmpDir, 'a.ts'), { content: a });
+    await index.compute(path.join(tmpDir, 'c.ts'), { content: c });
+
+    expect(index.getStats().cachedEntries).toBe(2);
+    index.resetStats();
+    // A (hot) is still RAM-cached: hit without a store round-trip miss.
+    await index.compute(path.join(tmpDir, 'a.ts'), { content: a });
+    expect(index.getStats().hits).toBe(1);
+    expect(index.getStats().misses).toBe(0);
+  });
+
   it('respects PauseToken during indexing computation', async () => {
     const index = new ContentAddressedIndex();
     const token = new PauseToken();

@@ -64,6 +64,15 @@ jobs:
         run: cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml --locked
       - name: Run Clippy with warnings denied
         run: cargo clippy --manifest-path apps/desktop/src-tauri/Cargo.toml --all-targets --all-features --locked -- -D warnings
+      - name: RustSec audit (Cargo.lock vulnerabilities)
+        uses: rustsec/audit-check@v2
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
+      - name: Install cargo-deny
+        run: cargo install cargo-deny --locked
+      - name: cargo deny check
+        working-directory: crates
+        run: cargo deny check advisories bans licenses sources
       - run: pnpm build:packages
       - run: pnpm --filter @ghita/desktop build
       - run: pnpm build:docs
@@ -114,6 +123,10 @@ jobs:
       - run: pnpm build:packages
       - name: Build web assets
         run: pnpm --filter @ghita/desktop build
+      - name: Build native addons
+        run: pnpm build:native --skip-tests
+      - name: Audit native addons (present, hashed, loadable)
+        run: node scripts/audit-native-load.mjs --strict
       - name: Build signed desktop artifacts
         working-directory: apps/desktop
         run: pnpm tauri build
@@ -177,6 +190,10 @@ jobs:
       - run: pnpm build:packages
       - name: Build web assets
         run: pnpm --filter @ghita/desktop build
+      - name: Build native addons
+        run: pnpm build:native --skip-tests
+      - name: Audit native addons (present, hashed, loadable)
+        run: node scripts/audit-native-load.mjs --strict
       - name: Build signed desktop artifacts
         working-directory: apps/desktop
         run: pnpm tauri build
@@ -250,6 +267,10 @@ jobs:
         run: pnpm --filter @ghita/desktop build
         env:
           NODE_OPTIONS: --max-old-space-size=8192
+      - name: Build native addons
+        run: pnpm build:native --skip-tests
+      - name: Audit native addons (present, hashed, loadable)
+        run: node scripts/audit-native-load.mjs --strict
       - name: Build signed desktop artifacts
         working-directory: apps/desktop
         # `app` must be a declared bundle so Tauri keeps the .app and emits the

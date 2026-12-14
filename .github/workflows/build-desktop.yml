@@ -30,6 +30,16 @@ jobs:
       - name: Build packages
         run: pnpm build:packages
 
+      # The installer only ships what `bundle.resources` lists, so the native
+      # addons must be built and staged *before* `tauri build`. Skipping this
+      # makes the shipped app fall back to TypeScript while every Rust LOC we
+      # added stays invisible.
+      - name: Build + stage native addons
+        run: pnpm build:native --skip-tests
+
+      - name: Verify native addons are loadable
+        run: node scripts/audit-native-load.mjs --strict
+
       - name: Build web assets
         run: pnpm --filter @ghita/desktop build
 
@@ -78,6 +88,16 @@ jobs:
       - name: Build packages
         run: pnpm build:packages
 
+      # The installer only ships what `bundle.resources` lists, so the native
+      # addons must be built and staged *before* `tauri build`. Skipping this
+      # makes the shipped app fall back to TypeScript while every Rust LOC we
+      # added stays invisible.
+      - name: Build + stage native addons
+        run: pnpm build:native --skip-tests
+
+      - name: Verify native addons are loadable
+        run: node scripts/audit-native-load.mjs --strict
+
       - name: Build web assets
         run: pnpm --filter @ghita/desktop build
 
@@ -120,6 +140,16 @@ jobs:
 
       - name: Build packages
         run: pnpm build:packages
+
+      # The installer only ships what `bundle.resources` lists, so the native
+      # addons must be built and staged *before* `tauri build`. Skipping this
+      # makes the shipped app fall back to TypeScript while every Rust LOC we
+      # added stays invisible.
+      - name: Build + stage native addons
+        run: pnpm build:native --skip-tests
+
+      - name: Verify native addons are loadable
+        run: node scripts/audit-native-load.mjs --strict
 
       - name: Build web assets
         run: pnpm --filter @ghita/desktop build

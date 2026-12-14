@@ -1,10 +1,10 @@
 import { describe, expect, it } from 'vitest';
 import { createServer } from 'node:http';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { AddressInfo } from 'node:net';
-import { HookManager, parseHookFile } from '../src/hooks/manager.js';
+import { HookManager, HOOK_STDOUT_MAX_BYTES, parseHookFile } from '../src/hooks/manager.js';
 import { HOOK_EVENT_NAMES } from '../src/hooks/types.js';
 import type { HookRule } from '../src/hooks/types.js';
 import { createReActAgent } from '../src/react/agent.js';
@@ -509,5 +509,93 @@ describe('ReAct agent integration (hooks + untrusted)', () => {
     expect(result.messages[0]?.getText()).toContain(OPERATOR_CHARTER);
     expect(result.messages[0]?.getText()).toContain('be brief');
     expect(result.messages[1] instanceof HumanMessage).toBe(true);
+  });
+});
+
+describe('HookManager shell timeout kill + stdout cap (T2-H9)', () => {
+  it('kills a hung shell hook at timeout instead of leaving an orphan', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'hook-kill-'));
+    const pidFile = join(dir, 'pid.txt');
+    try {
+      const manager = new HookManager([
+        {
+          id: 'hangs-forever',
+          events: ['PreToolUse'],
+          action: {
+            type: 'shell',
+            // Announce our pid, then hang well past the 1000ms timeout
+            // (1s leaves headroom over node startup before the hang).
+            command: `require("node:fs").writeFileSync(${JSON.stringify(pidFile)}, String(process.pid)); setTimeout(() => {}, 60000);`,
+            timeoutMs: 1000,
+          },
+        },
+      ]);
+      const outcome = await manager.dispatch({ event: 'PreToolUse', tool: 't' });
+      const result = outcome.results[0];
+      expect(result?.ok).toBe(false);
+      expect(result?.error).toContain('timeout after 1000ms');
+      expect(result?.decision).toBe('allow');
+
+      // Poll briefly: pid file written by the child, process must be gone.
+      const deadline = Date.now() + 10_000;
+      let pid: number | undefined;
+      let alive = true;
+      while (Date.now() < deadline) {
+        if (existsSync(pidFile)) {
+          pid = Number.parseInt(readFileSync(pidFile, 'utf8').trim(), 10);
+          try {
+            process.kill(pid, 0);
+          } catch {
+            alive = false;
+          }
+          if (!alive) break;
+        }
+        await new Promise((r) => setTimeout(r, 100));
+      }
+      expect(pid).toBeGreaterThan(0);
+      expect(alive).toBe(false);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }, 20_000);
+
+  it('caps accumulated stdout of a loud shell hook and flags truncation', async () => {
+    const manager = new HookManager([
+      {
+        id: 'loud',
+        events: ['PostToolUse'],
+        action: {
+          type: 'shell',
+          // Exit 2 so the accumulated stdout becomes the block reason —
+          // the observable surface for the accumulated buffer.
+          command: `process.stdout.write("x".repeat(${HOOK_STDOUT_MAX_BYTES * 2})); process.exit(2);`,
+        },
+      },
+    ]);
+    const outcome = await manager.dispatch({ event: 'PostToolUse', tool: 't' });
+    expect(outcome.decision).toBe('block');
+    const reason = outcome.results[0]?.reason ?? '';
+    expect(reason).toContain(`[stdout truncated at ${HOOK_STDOUT_MAX_BYTES} bytes]`);
+    expect(reason.endsWith(`[stdout truncated at ${HOOK_STDOUT_MAX_BYTES} bytes]`)).toBe(true);
+    // The 'x' payload is cut at the cap (marker replaces the tail).
+    const payload = reason.slice(0, reason.indexOf('[stdout truncated'));
+    expect(payload.length).toBe(HOOK_STDOUT_MAX_BYTES);
+    expect(/^x*$/.test(payload)).toBe(true);
+  }, 30_000);
+
+  it('leaves a normal small-output hook byte-exact (no truncation marker)', async () => {
+    const manager = new HookManager([
+      {
+        id: 'small-exit2',
+        events: ['PreToolUse'],
+        action: {
+          type: 'shell',
+          command: 'process.stdout.write("exact-reason"); process.exit(2);',
+        },
+      },
+    ]);
+    const outcome = await manager.dispatch({ event: 'PreToolUse', tool: 't' });
+    expect(outcome.decision).toBe('block');
+    expect(outcome.results[0]?.reason).toBe('exact-reason');
   });
 });

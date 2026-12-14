@@ -62,28 +62,10 @@
       "description": "Satellite / incubating packages",
       "defaultLines": 30,
       "packages": {
-        "packages/a11y": {
-          "lines": 30
-        },
         "packages/code-graph": {
           "lines": 30
         },
-        "packages/gui": {
-          "lines": 30
-        },
-        "packages/i18n": {
-          "lines": 30
-        },
-        "packages/integration": {
-          "lines": 30
-        },
         "packages/marketplace": {
-          "lines": 30
-        },
-        "packages/migration": {
-          "lines": 30
-        },
-        "packages/mobile-companion": {
           "lines": 30
         },
         "packages/monitoring": {
@@ -93,12 +75,6 @@
           "lines": 30
         },
         "packages/quotas": {
-          "lines": 30
-        },
-        "packages/relay-server": {
-          "lines": 30
-        },
-        "packages/voice": {
           "lines": 30
         }
       }

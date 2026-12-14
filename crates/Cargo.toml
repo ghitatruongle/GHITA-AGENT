@@ -1,9 +1,9 @@
 [workspace]
 resolver = "2"
-members = ["secscan", "retrieval", "codegraph", "sandbox", "tokenizer", "docloader", "store", "patch", "engine", "pty"]
+members = ["secscan", "retrieval", "codegraph", "sandbox", "tokenizer", "docloader", "store", "patch", "engine", "pty", "orchestration", "routing"]
 
 [workspace.package]
-version = "0.0.2-alpha"
+version = "0.0.2-beta"
 edition = "2021"
 license = "MIT"
 

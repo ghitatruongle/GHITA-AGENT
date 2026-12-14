@@ -22,17 +22,40 @@ jobs:
 
       - run: pnpm install --frozen-lockfile
 
+      # Blocking: an advisory dependency with a known high/critical CVE must
+      # fail the check, not write a green tick over the finding.
       - name: Audit dependencies (high severity)
         run: pnpm audit --audit-level=high
-        continue-on-error: true
 
       - name: Audit dependencies (critical severity)
         run: pnpm audit --audit-level=critical
-        continue-on-error: true
 
       - name: Check for outdated packages
         run: pnpm outdated
         continue-on-error: true
+
+  cargo-audit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: RustSec audit (Cargo.lock vulnerabilities)
+        uses: rustsec/audit-check@v2
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.99.0"
+
+      - name: Install cargo-deny
+        run: cargo install cargo-deny --locked
+
+      # denials/advisories/bans/licenses gate — advisories are blocking;
+      # bans on yanked/duplicate crates fail the run rather than warn.
+      - name: cargo deny check
+        working-directory: crates
+        run: cargo deny check advisories bans licenses sources
 
   codeql-scan:
     runs-on: ubuntu-latest
@@ -77,13 +100,11 @@ jobs:
         run: |
           npm install -g @cyclonedx/bom
           cyclonedx-bom -o sbom.npm.json
-        continue-on-error: true
 
       - name: Generate SPDX SBOM
         run: |
           npm install -g spdx-sbom-generator
           spdx-sbom-generator -p . -o sbom.spdx.json
-        continue-on-error: true
 
       - name: Upload SBOM artifacts
         uses: actions/upload-artifact@v4
@@ -108,7 +129,6 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: semgrep scan --config=auto --error --quiet
-        continue-on-error: true
 
   gitleaks-scan:
     runs-on: ubuntu-latest
@@ -119,4 +139,3 @@ jobs:
       - uses: gitleaks/gitleaks-action@v2
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        continue-on-error: true

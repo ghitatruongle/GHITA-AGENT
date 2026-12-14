@@ -114,6 +114,11 @@ apps/desktop/src-tauri/sidecar/node.exe
 apps/desktop/src-tauri/sidecar/meta.json
 apps/desktop/src-tauri/gen/schemas/
 
+# `binaries/` is staging output from `pnpm build:native`. The directory itself
+# is tracked (README only) because `bundle.resources` in tauri.conf.json lists
+# `binaries/*`, and an empty glob aborts every `cargo build` in src-tauri.
+apps/desktop/src-tauri/binaries/manifest.json
+
 # Pre-built installer artifacts & distributable binaries (never commit)
 /release/
 release/
@@ -273,6 +278,7 @@ cursor/
 # 9. LOCAL AGENT WORKSPACES, BENCHMARKS & TEMPORARY SCRIPTS
 # ──────────────────────────────────────────────────────────────────────────────
 refer_project/
+.refer-backup-*/
 mock-project/
 group/
 .openclaude/

@@ -1,0 +1,19 @@
+[package]
+name = "ghita-routing"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "GHITA model-router scoring core — task detection + recommendation ranking (T7 port of router/{recommend,adaptive,fallback}.ts)"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[features]
+default = []
+addon = ["dep:napi", "dep:napi-derive"]
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+napi = { version = "2", default-features = false, features = ["compat-mode", "napi4", "dyn-symbols"], optional = true }
+napi-derive = { version = "2", optional = true }

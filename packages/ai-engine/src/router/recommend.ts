@@ -3,6 +3,7 @@
 import type { AIProviderType } from '@ghita/shared';
 import type { ChatMessage, ChatOptions, AIProvider } from '../types.js';
 import { getModelPricing, type ModelPricing } from '../cost/tracker.js';
+import { loadNative } from '@ghita/native-bridge';
 
 // Task Type Detection
 
@@ -260,6 +261,84 @@ const TASK_KEYWORDS: Record<Exclude<TaskType, 'general'>, string[]> = {
   ],
 };
 
+// Native fast path (routing addon)
+//
+// The Rust `routing` crate (crates/routing) ports the STATELESS scoring core
+// of this module. The stateful lookups (live providerHealth map,
+// feedbackAffinity EMA, pricing table, preference set) are resolved in TS and
+// passed in as candidate fields, so the native and JS paths always see
+// identical inputs. napi exports surface as camelCase in JS
+// (`routing_recommend` → `routingRecommend`) while the JSON payload keys stay
+// snake_case (serde field names — no rename_all on the Rust structs).
+
+type RoutingNativeLike = {
+  routingRecommend?: (text: string, candidatesJson: string, configJson: string) => string;
+  /** Task-type detection from concatenated user-message text (napi.rs). */
+  routingDetectTaskType?: (text: string) => string;
+};
+
+/** Candidate consumed by the addon — mirrors `Candidate` (crates/routing/src/recommend.rs). */
+interface RoutingCandidate {
+  provider: string;
+  model: string;
+  task_affinity: number;
+  health: number;
+  input_cost_per_1k: number;
+  output_cost_per_1k: number;
+  preferred: boolean;
+}
+
+/** Scoring config — mirrors `ScoringConfig`. `max_cost_per_request: null`
+ *  represents TS `Infinity` (JSON cannot carry Infinity). */
+interface RoutingScoringConfig {
+  quality_weight: number;
+  cost_weight: number;
+  health_weight: number;
+  max_cost_per_request: number | null;
+}
+
+/** Scored entry returned by the addon — mirrors `ScoredRecommendation`. */
+interface RoutingNativeRecommendation {
+  provider: string;
+  model: string;
+  score: number;
+  reasoning: string[];
+  task_affinity: number;
+  provider_health: number;
+}
+
+/** Addon result envelope — mirrors `RecommendResult`. */
+interface RoutingNativeResult {
+  task_type: string;
+  recommendations: RoutingNativeRecommendation[];
+  best: RoutingNativeRecommendation | null;
+}
+
+/** Positive-only cache: once the addon resolves it sticks; while unavailable
+ *  every call re-probes so registerNative()/unregisterNative() (tests) take
+ *  effect without a stale null. */
+let routingNative: RoutingNativeLike | null = null;
+
+function getRoutingNative(): RoutingNativeLike | null {
+  if (routingNative) return routingNative;
+  try {
+    const bridge = loadNative<RoutingNativeLike>(
+      'routing',
+      undefined as unknown as RoutingNativeLike,
+    );
+    if (
+      bridge?.native &&
+      (typeof bridge.impl?.routingRecommend === 'function' ||
+        typeof bridge.impl?.routingDetectTaskType === 'function')
+    ) {
+      routingNative = bridge.impl;
+    }
+  } catch {
+    // addon absent/broken — the JS implementation below stays the source of truth
+  }
+  return routingNative;
+}
+
 // ProviderRecommendationSystem
 
 export class ProviderRecommendationSystem {
@@ -312,10 +391,29 @@ export class ProviderRecommendationSystem {
     const userMessages = messages.filter((m) => m.role === 'user');
     if (userMessages.length === 0) return 'general';
 
-    const text = userMessages
-      .map((m) => m.content)
-      .join(' ')
-      .toLowerCase();
+    const joined = userMessages.map((m) => m.content).join(' ');
+
+    // Native-first (audit routing): routingDetectTaskType ports this exact
+    // keyword scan (crates/routing/src/recommend.rs detect_task_type) and
+    // lowercases internally. Anything other than a plausible TaskType falls
+    // through to the original JS scan below, unchanged.
+    const native = getRoutingNative();
+    if (native && typeof native.routingDetectTaskType === 'function') {
+      try {
+        const detected = native.routingDetectTaskType(joined);
+        if (
+          typeof detected === 'string' &&
+          (detected === 'general' ||
+            Object.prototype.hasOwnProperty.call(TASK_KEYWORDS, detected))
+        ) {
+          return detected as TaskType;
+        }
+      } catch {
+        // native threw — the JS scan below stays the source of truth
+      }
+    }
+
+    const text = joined.toLowerCase();
 
     const scores = new Map<TaskType, number>();
     for (const [taskType, keywords] of Object.entries(TASK_KEYWORDS)) {
@@ -349,12 +447,21 @@ export class ProviderRecommendationSystem {
 
   /**
    * Get ranked provider/model recommendations for a conversation.
+   *
+   * Native-first: the stateful lookups (task affinity incl. feedback EMA,
+   * provider health, pricing, preference) are resolved in TS and the pure
+   * scoring/ranking core runs in the Rust `routing` addon. When the addon is
+   * absent, errors, or returns an unexpected shape, the original JS scoring
+   * loop below runs unchanged.
    */
   recommend(
     messages: ChatMessage[],
     _options?: ChatOptions,
     availableProviders?: AIProvider[],
   ): RecommendationResult {
+    const nativeResult = this.tryNativeRecommend(messages, availableProviders);
+    if (nativeResult) return nativeResult;
+
     const taskType = this.detectTaskType(messages);
     const available = new Set<AIProviderType>();
 
@@ -510,7 +617,138 @@ export class ProviderRecommendationSystem {
   }
 
   // Private helpers
-  
+
+  /**
+   * Native-first attempt for `recommend()`: resolve the stateful lookups in
+   * TS (task type, affinity incl. feedback EMA, provider health, pricing,
+   * preference), hand the pure scoring core to the Rust `routing` addon, and
+   * map the result back to `RecommendationResult`. Returns null when the
+   * addon is unavailable, throws, or returns an unexpected shape — the caller
+   * then runs the original JS scoring loop.
+   */
+  private tryNativeRecommend(
+    messages: ChatMessage[],
+    availableProviders?: AIProvider[],
+  ): RecommendationResult | null {
+    const native = getRoutingNative();
+    if (!native || typeof native.routingRecommend !== 'function') return null;
+
+    try {
+      const taskType = this.detectTaskType(messages);
+
+      // Same provider restriction as the JS path
+      const available = new Set<AIProviderType>();
+      if (availableProviders && availableProviders.length > 0) {
+        for (const p of availableProviders) available.add(p.type);
+      } else {
+        for (const k of Object.keys(this.providerModels)) {
+          available.add(k as AIProviderType);
+        }
+      }
+
+      // Candidates in provider×model iteration order (the addon's stable sort
+      // tie-breaks then match the JS path). All stateful lookups resolved here.
+      const candidates: RoutingCandidate[] = [];
+      const pricingByModel = new Map<string, ModelPricing>();
+      for (const providerType of available) {
+        const models = this.providerModels[providerType] ?? [];
+        for (const model of models) {
+          const pricing = getModelPricing(model);
+          pricingByModel.set(model, pricing);
+          candidates.push({
+            provider: providerType,
+            model,
+            task_affinity: this.getTaskAffinity(taskType, model),
+            health: this.getProviderHealth(providerType),
+            input_cost_per_1k: pricing.inputCostPer1k,
+            output_cost_per_1k: pricing.outputCostPer1k,
+            preferred: this.preferredProviders.has(providerType),
+          });
+        }
+      }
+
+      // Joined user text for task detection (Rust lowercases internally —
+      // same construction as detectTaskType above)
+      const joinedUserText = messages
+        .filter((m) => m.role === 'user')
+        .map((m) => m.content)
+        .join(' ');
+
+      const config: RoutingScoringConfig = {
+        quality_weight: this.qualityWeight,
+        cost_weight: this.costWeight,
+        health_weight: this.healthWeight,
+        // JSON cannot carry Infinity → null = no cost cap (Rust Option<f64>)
+        max_cost_per_request: Number.isFinite(this.maxCostPerRequest)
+          ? this.maxCostPerRequest
+          : null,
+      };
+
+      const raw = native.routingRecommend(
+        joinedUserText,
+        JSON.stringify(candidates),
+        JSON.stringify(config),
+      );
+      const parsed = JSON.parse(raw) as RoutingNativeResult;
+      if (
+        !parsed ||
+        typeof parsed.task_type !== 'string' ||
+        !Array.isArray(parsed.recommendations)
+      ) {
+        return null;
+      }
+      // Audit T7 #5: validate EACH entry, not just the top level. A
+      // version-mismatched addon (e.g. the old wrong camelCase doc comment)
+      // yields r.task_affinity/r.provider_health = undefined, silently
+      // corrupting ProviderRecommendation. Any malformed entry → JS fallback.
+      const validEntry = (r: RoutingNativeRecommendation): boolean =>
+        !!r &&
+        typeof r.provider === 'string' &&
+        typeof r.model === 'string' &&
+        typeof r.score === 'number' &&
+        Number.isFinite(r.score) &&
+        typeof r.task_affinity === 'number' &&
+        Number.isFinite(r.task_affinity) &&
+        typeof r.provider_health === 'number' &&
+        Number.isFinite(r.provider_health) &&
+        (r.reasoning === undefined || Array.isArray(r.reasoning));
+      if (!parsed.recommendations.every(validEntry)) {
+        return null;
+      }
+
+      // Map back to the TS shape. The addon does not return pricing, so
+      // estimatedCost is re-attached from the lookups resolved above.
+      const recommendations: ProviderRecommendation[] = parsed.recommendations.map((r) => ({
+        provider: r.provider as AIProviderType,
+        model: r.model,
+        score: r.score,
+        reasoning: Array.isArray(r.reasoning) ? r.reasoning : [],
+        estimatedCost: pricingByModel.get(r.model) ?? getModelPricing(r.model),
+        taskAffinity: r.task_affinity,
+        providerHealth: r.provider_health,
+      }));
+
+      let best: ProviderRecommendation | null = recommendations[0] ?? null;
+      const nativeBest = parsed.best;
+      if (nativeBest && typeof nativeBest.model === 'string') {
+        const match = recommendations.find(
+          (r) => r.provider === nativeBest.provider && r.model === nativeBest.model,
+        );
+        if (match) best = match;
+      }
+
+      return {
+        taskType: (parsed.task_type || taskType) as TaskType,
+        recommendations,
+        best,
+        analyzedAt: Date.now(),
+      };
+    } catch {
+      // native path failed for any reason — fall back to the JS loop
+      return null;
+    }
+  }
+
   /**
    * Score cost efficiency: cheaper models get higher scores.
    * Normalized against a max reference cost.

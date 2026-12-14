@@ -202,18 +202,92 @@ function binaryName(token: string): string {
   return withoutExt.toLowerCase();
 }
 
+/**
+ * Env-assignment prefix (`FOO=bar cmd …`, `FOO="a b" cmd …`): after quote-aware
+ * tokenisation a quoted value is already one token, so this matches the
+ * token text. Only shell-legal names count. Known limit (static parse):
+ * `FOO=$x rm …` is still skipped — `$x`'s value is unknowable here, but the
+ * token after the prefix is the real binary either way. A segment of ONLY
+ * assignments (`FOO=bar`) is a no-op in shell, so no binary remains.
+ */
+const ENV_ASSIGNMENT = /^[A-Za-z_][A-Za-z0-9_]*=/;
+
+function skipEnvAssignments(tokens: string[]): number {
+  let index = 0;
+  while (index < tokens.length && ENV_ASSIGNMENT.test(tokens[index] ?? '')) index += 1;
+  return index;
+}
+
 /** Parse one segment into tokens + normalised binary. */
 export function parseSegment(raw: string): CommandSegment {
   const tokens = tokenize(raw);
-  return { raw, tokens, binary: tokens.length > 0 ? binaryName(tokens[0] ?? '') : '' };
+  const binaryToken = tokens[skipEnvAssignments(tokens)];
+  return { raw, tokens, binary: binaryToken ? binaryName(binaryToken) : '' };
 }
 
 const EFFECT_PRECEDENCE: Record<ExecPolicyEffect, number> = { allow: 0, ask: 1, deny: 2 };
 
+/**
+ * Where the subcommand sequence starts in a segment's args. For `git`, global
+ * options precede the subcommand: `-c <kv>` and `-C <path>` each consume the
+ * following token (`git -c core.pager=… push --force` previously evaded the
+ * force-push rule, whose subcommands were compared against `-c, core.pager=…`).
+ * Only these two value-taking globals are skipped; `--git-dir=<x> push` and
+ * combined forms (`-cfoo=bar`) remain blind spots (see residual risks).
+ * Other binaries keep the historical args[0..] comparison untouched.
+ */
+function subcommandStart(segment: CommandSegment): number {
+  if (segment.binary !== 'git') return 0;
+  const args = segment.tokens.slice(skipEnvAssignments(segment.tokens) + 1);
+  let index = 0;
+  while (
+    index < args.length &&
+    (args[index] === '-c' || args[index] === '-C') &&
+    index + 1 < args.length
+  ) {
+    index += 2;
+  }
+  return index;
+}
+
+/**
+ * Command substitution present outside single quotes? `$(…)` and backticks
+ * run a nested command the static parse cannot see, so the segment can never
+ * be a plain allow. Arithmetic `$((…))` also matches `$(` here — deliberately
+ * conservative (it can index arrays / expand `$VAR`); the cost is an `ask`
+ * for a benign arithmetic expansion, never a missed nested command.
+ */
+function hasCommandSubstitution(raw: string): boolean {
+  let inSingleQuotes = false;
+  for (let i = 0; i < raw.length; i++) {
+    const ch = raw[i];
+    if (ch === "'") {
+      inSingleQuotes = !inSingleQuotes;
+      continue;
+    }
+    if (inSingleQuotes) continue;
+    if (ch === '`') return true;
+    if (ch === '$' && raw[i + 1] === '(') return true;
+  }
+  return false;
+}
+
 function evaluateSegment(segment: CommandSegment, rules: ExecPolicyRule[]): ExecPolicyVerdict {
-  const args = segment.tokens.slice(1);
+  const args = segment.tokens.slice(skipEnvAssignments(segment.tokens) + 1);
   const argsText = args.join(' ');
-  let verdict: ExecPolicyVerdict = { decision: 'allow', matchedRule: null, segment: null };
+  // Substitution floor (see hasCommandSubstitution): EFFECT_PRECEDENCE
+  // already enforces deny > ask > allow, so a deny rule on the outer binary
+  // still wins, and this only raises a would-be allow to ask. (matchedRule
+  // stays null: no single rule owns this verdict.)
+  let verdict: ExecPolicyVerdict = hasCommandSubstitution(segment.raw)
+    ? {
+        decision: 'ask',
+        matchedRule: null,
+        segment,
+        reason:
+          'command substitution ($(…) or backticks) can run a nested command the static policy cannot inspect; explicit approval required.',
+      }
+    : { decision: 'allow', matchedRule: null, segment: null };
   for (const rule of rules) {
     // Binary family match: a rule for `mkfs` also covers `mkfs.ext4`,
     // `mkfs.vfat`, … (variant binaries share the same capability).
@@ -221,7 +295,8 @@ function evaluateSegment(segment: CommandSegment, rules: ExecPolicyRule[]): Exec
       segment.binary === rule.binary || segment.binary.startsWith(`${rule.binary}.`);
     if (!binaryMatch) continue;
     if (rule.subcommands && rule.subcommands.length > 0) {
-      const actualSub = args.slice(0, rule.subcommands.length);
+      const start = subcommandStart(segment);
+      const actualSub = args.slice(start, start + rule.subcommands.length);
       const subMatch =
         actualSub.length === rule.subcommands.length &&
         rule.subcommands.every((sub, index) => (actualSub[index] ?? '').toLowerCase() === sub);

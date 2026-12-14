@@ -502,29 +502,26 @@ const SECRET_PATTERNS: SecretPattern[] = [
 
 // --- Native fast path (secscan addon) ---
 
-type SecscanNativeLike = {
-  scanFast?: (
-    content: string,
-    rules: Array<{ id: string; pattern: string; negative?: string | null }>,
-  ) => { lines?: Uint32Array } | undefined;
+/** One rule as sent to the flags-aware native `scanSecrets` (all fields required by the napi reader). */
+type SecscanNativeRule = {
+  type: string;
+  provider: string;
+  pattern: string;
+  flags?: string;
+  confidence: number;
+  description: string;
 };
 
-let secscanNative: SecscanNativeLike | null | undefined;
+/** Flags-aware native scan mirroring the JS loop below (contract-parity findings). */
+type SecscanScanSecretsFn = (
+  content: string,
+  rules: SecscanNativeRule[],
+  allowlist: string[],
+) => SecretFinding[];
 
-function getSecscanNative(): SecscanNativeLike | null {
-  if (secscanNative !== undefined) return secscanNative;
-  try {
-    const bridge = loadNative<SecscanNativeLike>(
-      'secscan',
-      undefined as unknown as SecscanNativeLike,
-    );
-    secscanNative =
-      bridge?.native && typeof bridge.impl?.scanFast === 'function' ? bridge.impl : null;
-  } catch {
-    secscanNative = null;
-  }
-  return secscanNative ?? null;
-}
+type SecscanNativeLike = {
+  scanSecrets?: SecscanScanSecretsFn;
+};
 
 /**
  * Regex-crate-compatible subset marker: look-around is not supported by the
@@ -532,42 +529,107 @@ function getSecscanNative(): SecscanNativeLike | null {
  */
 const HAS_LOOKAROUND = /\(\?[<=!]/;
 
+/**
+ * Validate a native `scanSecrets` reply against the `SecretFinding[]`
+ * contract before trusting it: an array whose every element carries all
+ * eight fields with the right types, finite confidence, integer spans
+ * inside the content, and a `value` that is exactly the content slice at
+ * [start, end) (UTF-16 indices, like JS). Any deviation returns null and
+ * the caller latches the native leg off — a subtly wrong reply (shifted
+ * spans would corrupt redaction) must never reach the result tail.
+ */
+function validateNativeFindings(raw: unknown, content: string): SecretFinding[] | null {
+  if (!Array.isArray(raw)) return null;
+  const findings: SecretFinding[] = [];
+
+  for (const item of raw) {
+    if (typeof item !== 'object' || item === null) return null;
+    const f = item as Record<string, unknown>;
+    const { type, provider, value, start, end, confidence, description, maskedValue } = f;
+
+    if (
+      typeof type !== 'string' ||
+      typeof provider !== 'string' ||
+      typeof value !== 'string' ||
+      typeof description !== 'string' ||
+      typeof maskedValue !== 'string'
+    ) {
+      return null;
+    }
+    if (typeof confidence !== 'number' || !Number.isFinite(confidence)) return null;
+    if (
+      typeof start !== 'number' ||
+      typeof end !== 'number' ||
+      !Number.isInteger(start) ||
+      !Number.isInteger(end) ||
+      start < 0 ||
+      end < start ||
+      end > content.length
+    ) {
+      return null;
+    }
+    if (value.length !== end - start) return null;
+    if (content.slice(start, end) !== value) return null;
+
+    findings.push({
+      type: type as SecretType,
+      provider: provider as SecretProvider,
+      value,
+      start,
+      end,
+      confidence,
+      description,
+      maskedValue,
+    });
+  }
+
+  return findings;
+}
+
 // --- Secret Detector ---
 
 export class SecretDetector {
   private patterns: SecretPattern[];
   private allowlist: Set<string>;
+  // Lazy per-instance native probe: undefined = not probed yet, function =
+  // probed available, null = latched off after a throw/malformed reply.
+  private nativeScanSecrets: SecscanScanSecretsFn | null | undefined = undefined;
 
   constructor(options?: { customPatterns?: SecretPattern[]; allowlist?: string[] }) {
     this.patterns = [...SECRET_PATTERNS, ...(options?.customPatterns ?? [])];
     this.allowlist = new Set(options?.allowlist ?? []);
   }
 
-  /** Detect secrets in content */
-  detect(content: string): SecretDetectionResult {
-    // Native fast path: one combined-regex pass decides whether ANY known
-    // secret shape exists. Real-world content is usually secret-free, letting
-    // us skip the 80+ JS regex loop entirely. The JS path below stays the
-    // source of truth for exact spans and redaction. Rules are rebuilt from
-    // THIS instance's pattern list so customPatterns are covered too.
-    const secscan = getSecscanNative();
-    if (secscan?.scanFast) {
-      try {
-        const rules = this.patterns
-          .filter((p) => !HAS_LOOKAROUND.test(p.pattern.source))
-          .map((p, i) => ({ id: `r${i}`, pattern: p.pattern.source }));
-        const pre = secscan.scanFast(content, rules);
-        if ((pre?.lines?.length ?? 0) === 0) {
-          return { detected: false, findings: [], summary: 'No secrets detected' };
-        }
-      } catch {
-        // native unavailable or a pattern rejected by the regex crate — run JS
+  /**
+   * Lazily probe the native flags-aware `scanSecrets` for this instance.
+   * Only a callable export is cached; absent/throwing keeps JS. Probed per
+   * instance so a fake registered via `@ghita/native-bridge` is picked up by
+   * fresh instances; a throw or a malformed reply latches this instance back
+   * to the JS path permanently.
+   */
+  private getNativeScanSecrets(): SecscanScanSecretsFn | null {
+    if (this.nativeScanSecrets !== undefined) return this.nativeScanSecrets;
+    try {
+      const bridge = loadNative<SecscanNativeLike>(
+        'secscan',
+        undefined as unknown as SecscanNativeLike,
+      );
+      const fn = bridge?.impl?.scanSecrets;
+      if (typeof fn === 'function') {
+        this.nativeScanSecrets = fn;
+        return fn;
       }
+    } catch {
+      // addon load failed — JS path below
     }
+    return null;
+  }
 
+  /** The original JS matching loop over a pattern subset (allowlist, min length, masking). */
+  private scanPatternsJs(content: string, patterns: SecretPattern[]): SecretFinding[] {
     const findings: SecretFinding[] = [];
 
-    for (const { type, provider, pattern, confidence, description } of this.patterns) {
+    for (const { type, provider, pattern, confidence, description } of patterns) {
       const regex = new RegExp(pattern.source, pattern.flags);
       let match: RegExpExecArray | null;
 
@@ -593,6 +655,58 @@ export class SecretDetector {
       }
     }
 
+    return findings;
+  }
+
+  /** Detect secrets in content */
+  detect(content: string): SecretDetectionResult {
+    const lookaroundPatterns = this.patterns.filter((p) => HAS_LOOKAROUND.test(p.pattern.source));
+    const scanSecrets = this.getNativeScanSecrets();
+
+    if (scanSecrets) {
+      // Native main search replaces both the scanFast pre-filter (it returns
+      // [] when nothing matches, at the cost of one native call instead of
+      // skipping 80+ JS regexes — and without scanFast's case-sensitivity
+      // hole: scanFast compiles sources without flags, so a `gi` rule misses
+      // uppercase input and the early return swallowed a real secret) and the
+      // JS loop for every regex-crate-compatible rule. Lookaround rules stay
+      // JS-only and merge in below.
+      try {
+        const rules: SecscanNativeRule[] = this.patterns
+          .filter((p) => !HAS_LOOKAROUND.test(p.pattern.source))
+          .map((p) => ({
+            type: p.type,
+            provider: p.provider,
+            pattern: p.pattern.source,
+            flags: p.pattern.flags,
+            confidence: p.confidence,
+            description: p.description,
+          }));
+        const nativeFindings = validateNativeFindings(
+          scanSecrets(content, rules, [...this.allowlist]),
+          content,
+        );
+        if (nativeFindings !== null) {
+          const findings = [...nativeFindings, ...this.scanPatternsJs(content, lookaroundPatterns)];
+          return this.finishDetection(content, findings);
+        }
+        // Malformed reply — fall through to the untouched JS path below.
+      } catch {
+        // Pattern rejected by the regex crate (no partial results) — fall through.
+      }
+      this.nativeScanSecrets = null;
+    }
+    // No scanSecrets (addon absent, old addon without scanSecrets, or the
+    // native leg latched off above): run the full JS loop. The legacy
+    // scanFast pre-filter is gone — it compiled sources without flags, so
+    // uppercase input for a `gi` rule could early-return and swallow a real
+    // secret; the JS loop has no such hole.
+
+    return this.finishDetection(content, this.scanPatternsJs(content, this.patterns));
+  }
+
+  /** Shared result tail: sort, dedup, redact, summarize (unchanged semantics). */
+  private finishDetection(content: string, findings: SecretFinding[]): SecretDetectionResult {
     // Sort by position
     findings.sort((a, b) => a.start - b.start);
 

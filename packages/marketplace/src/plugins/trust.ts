@@ -41,8 +41,18 @@ export function evaluateTrust(
   if (input.scanVerdict === 'suspicious') {
     return { level: 'quarantined', reason: 'supply-chain scan flagged as suspicious' };
   }
+  // A claimed signature that was never verified must not buy trust: callers
+  // that rely on `trusted`/`verified` have to go through verifySignature().
+  // Here we only downgrade — an unverified signature at policy level
+  // trusted/verified drops the effective level to community.
   const base = policy.level;
   if (base === 'trusted' || base === 'verified') {
+    if (!input.signature) {
+      return {
+        level: 'community',
+        reason: `publisher claims ${base} but carries no signature — unverified, downgraded to community`,
+      };
+    }
     return { level: base, reason: `publisher trust level: ${base}` };
   }
   if ((input.reputation ?? 0) < 0.2) {

@@ -23,7 +23,29 @@ export class LspClient extends EventEmitter {
   /** Hard deadline for any single LSP request — a hung server must not wedge start/stop. */
   private static readonly REQUEST_TIMEOUT_MS = 15_000;
 
+  /**
+   * Hard caps on inbound framing. `messageBuffer` accumulates raw stdout
+   * bytes until a full Content-Length body arrives, so without a cap a
+   * server that declares a huge body (or never terminates its header)
+   * grows RAM without bound.
+   *
+   * Basis: the closest repo precedents are ai-engine's
+   * `READ_FILE_MAX_BYTES` (5 MiB, workspace-tools.ts) and the SSE reader's
+   * `DEFAULT_MAX_BUFFER_CHARS` (1_000_000 chars, sse-frames.ts). Both are
+   * too tight for LSP — a legitimate `publishDiagnostics` for a generated
+   * file or whole-file `formatting` edits can exceed them — so the message
+   * cap is ~3x the file cap: generous for real servers, still finite.
+   * The header cap applies to the bytes before the first `\r\n\r\n`.
+   */
+  private static readonly MAX_MESSAGE_BYTES = 16 * 1024 * 1024;
+  private static readonly MAX_HEADER_BYTES = 8 * 1024;
+  /** Raw accumulation ceiling: one maximal header block plus one maximal body. */
+  private static readonly MAX_BUFFER_BYTES =
+    LspClient.MAX_MESSAGE_BYTES + LspClient.MAX_HEADER_BYTES;
+
   private process: ChildProcess | null = null;
+  /** Latched once framing exceeds a cap; ignores further stdout until restart. */
+  private framingTerminated = false;
   // Raw bytes, not a string: Content-Length counts UTF-8 bytes and string
   // indices silently diverge on multi-byte characters.
   private messageBuffer: Buffer = Buffer.alloc(0);
@@ -55,6 +77,7 @@ export class LspClient extends EventEmitter {
    */
   async start(rootUri?: string): Promise<void> {
     if (this.process) return;
+    this.framingTerminated = false;
 
     try {
       this.process = spawn(this.config.command, this.config.args, {
@@ -272,11 +295,38 @@ export class LspClient extends EventEmitter {
   }
 
   private handleStdout(chunk: Buffer): void {
+    if (this.framingTerminated) return;
     this.messageBuffer = Buffer.concat([this.messageBuffer, chunk]);
+
+    // Waiting for a header terminator that never comes (or arrives after an
+    // absurd run of header bytes) is a protocol violation — fail fast
+    // instead of accumulating forever.
+    const headerEnd0 = this.messageBuffer.indexOf('\r\n\r\n');
+    if (headerEnd0 === -1 && this.messageBuffer.length > LspClient.MAX_HEADER_BYTES) {
+      this.failFraming(
+        `LSP header exceeded ${LspClient.MAX_HEADER_BYTES} bytes without a header terminator`,
+      );
+      return;
+    }
+    // Total accumulation ceiling (one maximal header + one maximal body,
+    // possibly spanning several chunks). Anything beyond means the server
+    // is streaming an unbounded incomplete message.
+    if (this.messageBuffer.length > LspClient.MAX_BUFFER_BYTES) {
+      this.failFraming(
+        `LSP message buffer exceeded ${LspClient.MAX_BUFFER_BYTES} bytes without a complete message`,
+      );
+      return;
+    }
 
     while (true) {
       const headerEnd = this.messageBuffer.indexOf('\r\n\r\n');
       if (headerEnd === -1) break;
+      if (headerEnd > LspClient.MAX_HEADER_BYTES) {
+        this.failFraming(
+          `LSP header exceeded ${LspClient.MAX_HEADER_BYTES} bytes before its terminator`,
+        );
+        return;
+      }
       const header = this.messageBuffer.subarray(0, headerEnd).toString('utf-8');
       const headerMatch = header.match(/Content-Length:\s*(\d+)/i);
       if (!headerMatch) {
@@ -287,6 +337,16 @@ export class LspClient extends EventEmitter {
 
       const contentLen = parseInt(headerMatch[1] ?? '0', 10);
       const bodyStart = headerEnd + 4;
+
+      // A declared body larger than the cap can never be legitimate — the
+      // buffer would only grow while waiting for bytes that must not be
+      // accepted anyway.
+      if (contentLen > LspClient.MAX_MESSAGE_BYTES) {
+        this.failFraming(
+          `LSP Content-Length ${contentLen} exceeds the ${LspClient.MAX_MESSAGE_BYTES}-byte message cap`,
+        );
+        return;
+      }
 
       // Compare BYTE counts against the byte buffer — never string lengths.
       if (this.messageBuffer.length < bodyStart + contentLen) {
@@ -365,6 +425,25 @@ export class LspClient extends EventEmitter {
         this.deferredManager.enqueue(diff.newDiagnostics);
       }
       this.emit('diagnostics', { filePath: decodedPath, diagnostics, diff });
+    }
+  }
+
+  /**
+   * Framing exceeded a hard cap: treat it as a protocol violation and tear
+   * the connection down through the existing cleanup() path (kills the
+   * child, rejects pending requests, clears the buffer). Latched so any
+   * further stdout chunks are ignored until the next start().
+   */
+  private failFraming(reason: string): void {
+    if (this.framingTerminated) return;
+    this.framingTerminated = true;
+    this.cleanup();
+    // EventEmitter throws on an unlistened 'error' event; this cleanup path
+    // may run before any listener is attached, so only emit when observed.
+    // (No-process clients — unit tests driving handleStdout directly — still
+    // surface framing failures to any attached listener.)
+    if (this.listenerCount('error') > 0) {
+      this.emit('error', new Error(reason));
     }
   }
 

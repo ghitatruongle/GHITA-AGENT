@@ -1,23 +1,59 @@
-// @ghita/i18n -- Translation Loader Registry
+// @ghita/i18n -- dictionary loading.
+//
+// The six locale files are JSON data, imported statically so Vite/Rollup can
+// bundle them (no network, no fs at runtime — the desktop renderer is a
+// browser context). `withVersion` swaps the `{{APP_VERSION}}` placeholder for
+// the caller-supplied label at load time.
 
-import type { Locale, TranslationMessages } from './types.js';
+import en from './locales/en.json' with { type: 'json' };
+import vi from './locales/vi.json' with { type: 'json' };
+import zh from './locales/zh.json' with { type: 'json' };
+import ru from './locales/ru.json' with { type: 'json' };
+import ja from './locales/ja.json' with { type: 'json' };
+import ko from './locales/ko.json' with { type: 'json' };
 
-export type TranslationLoader = (locale: Locale) => Promise<TranslationMessages>;
+import { createTranslator, fallbackChain, withVersion } from './translator.js';
+import {
+  DEFAULT_LOCALE,
+  type LocaleCode,
+  type TFunction,
+  type TranslationTree,
+} from './types.js';
 
-export class TranslationLoaderRegistry {
-  private readonly loaders = new Map<Locale, TranslationLoader>();
+const RAW_DICTIONARIES: Record<LocaleCode, TranslationTree> = {
+  en: en as TranslationTree,
+  vi: vi as TranslationTree,
+  zh: zh as TranslationTree,
+  ru: ru as TranslationTree,
+  ja: ja as TranslationTree,
+  ko: ko as TranslationTree,
+};
 
-  register(locale: Locale, loader: TranslationLoader): void {
-    this.loaders.set(locale, loader);
+/**
+ * Build every dictionary with the version label applied.
+ * Call once per version (i.e. once per app boot) and reuse the result.
+ */
+export function loadDictionaries(versionLabel: string): Record<LocaleCode, TranslationTree> {
+  const out = {} as Record<LocaleCode, TranslationTree>;
+  for (const [locale, tree] of Object.entries(RAW_DICTIONARIES) as [LocaleCode, TranslationTree][]) {
+    out[locale] = withVersion(tree, versionLabel);
   }
+  return out;
+}
 
-  async load(locale: Locale): Promise<TranslationMessages> {
-    const loader = this.loaders.get(locale);
-    if (!loader) throw new Error(`No loader registered for locale: ${locale}`);
-    return loader(locale);
-  }
+/** `t()` for one locale, with the standard fallback chain applied. */
+export function translatorFor(
+  locale: LocaleCode,
+  dictionaries: Record<LocaleCode, TranslationTree>,
+): TFunction {
+  const chain = fallbackChain(locale);
+  return createTranslator({
+    locale,
+    dictionaries: chain.map((code) => dictionaries[code] ?? dictionaries[DEFAULT_LOCALE]),
+  });
+}
 
-  has(locale: Locale): boolean {
-    return this.loaders.has(locale);
-  }
+/** Raw (placeholder-bearing) dictionaries — for scripts and key checks. */
+export function rawDictionaries(): Record<LocaleCode, TranslationTree> {
+  return RAW_DICTIONARIES;
 }

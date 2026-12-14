@@ -9,6 +9,10 @@ export interface CacheEntry<T = unknown> {
   size: number;
   tags: string[];
   embedding?: number[];
+  /** Previous (more recently used) entry in the LRU list. */
+  prev?: CacheEntry<T> | null;
+  /** Next (less recently used) entry in the LRU list. */
+  next?: CacheEntry<T> | null;
 }
 
 /** LRU eviction policy */

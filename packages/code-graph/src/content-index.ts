@@ -12,6 +12,14 @@ import type { ParseOptions, ContentCacheEntry } from './types.js';
 
 export interface ContentIndexOptions {
   store?: SQLiteGraphStore | null;
+  /**
+   * RAM ceiling for the in-memory AST cache, in estimated bytes. Eviction
+   * only drops RAM copies — SQLite (when attached) stays the durable
+   * source, and entries are re-parsed on miss when there is no store.
+   */
+  maxMemoryCacheBytes?: number;
+  /** Entry-count ceiling for the in-memory AST cache (LRU, oldest first). */
+  maxMemoryCacheEntries?: number;
 }
 
 export interface ContentIndexStats {
@@ -20,11 +28,69 @@ export interface ContentIndexStats {
   hitRate: number;
   cachedEntries: number;
   taggedFiles: number;
+  /** Estimated bytes currently held by the in-memory cache. */
+  memoryCacheBytes: number;
+}
+
+/**
+ * Rough byte estimate for one cached entry, in the spirit of the RAM cache
+ * in memory/src/semantic/rustAddon.ts (`key.length * 2 + vector.length * 8
+ * + 64`). JS strings are UTF-16 internally, hence `* 2`; a flat per-record
+ * overhead covers the object/array scaffolding. This is a sizing heuristic
+ * for eviction, not an exact heap measure — it only needs to grow
+ * monotonically with the real payload so eviction stays proportional.
+ */
+function estimateEntryBytes(entry: ContentCacheEntry): number {
+  const str = (s: string | undefined): number => (s ? s.length * 2 : 0);
+  let bytes = 64 + str(entry.contentHash) + str(entry.filePath);
+  for (const n of entry.nodes) {
+    bytes +=
+      256 +
+      str(n.id) +
+      str(n.name) +
+      str(n.qualifiedName) +
+      str(n.filePath) +
+      str(n.excerpt) +
+      str(n.docComment) +
+      str(n.returnType) +
+      str(n.parentId);
+    for (const p of n.parameters ?? []) bytes += str(p) + 16;
+    for (const t of n.tags) bytes += str(t) + 16;
+  }
+  for (const e of entry.edges) {
+    bytes += 128 + str(e.from) + str(e.to) + str(e.kind);
+  }
+  for (const imp of entry.imports) {
+    bytes += 128 + str(imp.moduleSpecifier) + str(imp.defaultImport) + str(imp.namespaceImport) + str(imp.sourceFile);
+    for (const name of imp.namedImports) bytes += str(name) + 16;
+  }
+  return bytes;
 }
 
 export class ContentAddressedIndex {
+  /**
+   * RAM ceilings for `memoryCache`. Byte basis mirrors the embedding RAM
+   * cache in memory/src/semantic/rustAddon.ts (100 MiB default,
+   * `maxCacheSizeBytes`) but at half that size: AST entries are far larger
+   * and more numerous than embedding vectors, and SQLite underneath keeps
+   * the durable copy, so RAM only needs to hold the hot working set. The
+   * entry cap is a cheap backstop for many-small-files workloads where
+   * byte estimates stay under the byte ceiling while entry count (and
+   * per-entry object overhead, which estimates undercount) keeps growing.
+   * Eviction is plain LRU by Map insertion order (see `cacheEntry`) —
+   * same policy shape as rustAddon's `evictLeastRecentlyUsed`, no new
+   * dependency, no extra timestamp bookkeeping.
+   */
+  private static readonly DEFAULT_MAX_MEMORY_CACHE_BYTES = 50 * 1024 * 1024;
+  private static readonly DEFAULT_MAX_MEMORY_CACHE_ENTRIES = 10_000;
+
   private store: SQLiteGraphStore | null = null;
   private memoryCache = new Map<string, ContentCacheEntry>();
+  /** Estimated bytes per memoryCache key; sums to memoryCacheBytes. */
+  private memoryCacheSizes = new Map<string, number>();
+  private memoryCacheBytes = 0;
+  private readonly maxMemoryCacheBytes: number;
+  private readonly maxMemoryCacheEntries: number;
   private tagMap = new Map<string, Set<string>>(); // filePath -> Set<tag>
   private reverseTagMap = new Map<string, Set<string>>(); // tag -> Set<filePath>
   private hits = 0;
@@ -32,6 +98,54 @@ export class ContentAddressedIndex {
 
   constructor(options: ContentIndexOptions = {}) {
     this.store = options.store ?? null;
+    this.maxMemoryCacheBytes = ContentAddressedIndex.sanitizeCap(
+      options.maxMemoryCacheBytes,
+      ContentAddressedIndex.DEFAULT_MAX_MEMORY_CACHE_BYTES,
+    );
+    this.maxMemoryCacheEntries = ContentAddressedIndex.sanitizeCap(
+      options.maxMemoryCacheEntries,
+      ContentAddressedIndex.DEFAULT_MAX_MEMORY_CACHE_ENTRIES,
+    );
+  }
+
+  private static sanitizeCap(value: number | undefined, fallback: number): number {
+    return value !== undefined && Number.isFinite(value) && value > 0
+      ? Math.floor(value)
+      : fallback;
+  }
+
+  /**
+   * Insert/refresh `entry` in the RAM cache as most-recently-used, then
+   * evict least-recently-used entries (Map head) until both caps hold.
+   * Every memoryCache write goes through here so accounting and eviction
+   * cannot drift. Evicted entries remain available from SQLite when a
+   * store is attached, or are simply re-parsed on the next miss.
+   */
+  private cacheEntry(entry: ContentCacheEntry): void {
+    const key = entry.contentHash;
+    const size = estimateEntryBytes(entry);
+
+    const previous = this.memoryCacheSizes.get(key);
+    if (previous !== undefined) {
+      this.memoryCacheBytes -= previous;
+      // Delete + re-set moves the key to the MRU tail of the Map.
+      this.memoryCache.delete(key);
+    }
+
+    this.memoryCache.set(key, entry);
+    this.memoryCacheSizes.set(key, size);
+    this.memoryCacheBytes += size;
+
+    while (
+      this.memoryCache.size > 0 &&
+      (this.memoryCache.size > this.maxMemoryCacheEntries ||
+        this.memoryCacheBytes > this.maxMemoryCacheBytes)
+    ) {
+      const oldestKey = this.memoryCache.keys().next().value as string;
+      this.memoryCache.delete(oldestKey);
+      this.memoryCacheBytes -= this.memoryCacheSizes.get(oldestKey) ?? 0;
+      this.memoryCacheSizes.delete(oldestKey);
+    }
   }
 
   /**
@@ -68,15 +182,19 @@ export class ContentAddressedIndex {
 
     const contentHash = ContentAddressedIndex.hashContent(content);
 
-    // 1. Check in-memory cache
+    // 1. Check in-memory cache (a hit refreshes LRU recency)
     let cached = this.memoryCache.get(contentHash);
+    if (cached) {
+      this.memoryCache.delete(contentHash);
+      this.memoryCache.set(contentHash, cached);
+    }
 
     // 2. Check SQLite store if not in memory
     if (!cached && this.store) {
       const storeEntry = this.store.getCachedParseResult(contentHash);
       if (storeEntry) {
         cached = storeEntry;
-        this.memoryCache.set(contentHash, storeEntry);
+        this.cacheEntry(storeEntry);
       }
     }
 
@@ -98,7 +216,7 @@ export class ContentAddressedIndex {
       createdAt: Date.now(),
     };
 
-    this.memoryCache.set(contentHash, entry);
+    this.cacheEntry(entry);
     if (this.store) {
       this.store.setCachedParseResult(entry);
     }
@@ -119,11 +237,15 @@ export class ContentAddressedIndex {
     const contentHash = ContentAddressedIndex.hashContent(content);
 
     let cached = this.memoryCache.get(contentHash);
+    if (cached) {
+      this.memoryCache.delete(contentHash);
+      this.memoryCache.set(contentHash, cached);
+    }
     if (!cached && this.store) {
       const storeEntry = this.store.getCachedParseResult(contentHash);
       if (storeEntry) {
         cached = storeEntry;
-        this.memoryCache.set(contentHash, storeEntry);
+        this.cacheEntry(storeEntry);
       }
     }
 
@@ -143,7 +265,7 @@ export class ContentAddressedIndex {
       createdAt: Date.now(),
     };
 
-    this.memoryCache.set(contentHash, entry);
+    this.cacheEntry(entry);
     if (this.store) {
       this.store.setCachedParseResult(entry);
     }
@@ -301,6 +423,7 @@ export class ContentAddressedIndex {
       hitRate,
       cachedEntries: this.memoryCache.size,
       taggedFiles: this.tagMap.size,
+      memoryCacheBytes: this.memoryCacheBytes,
     };
   }
 
@@ -317,6 +440,8 @@ export class ContentAddressedIndex {
    */
   clear(): void {
     this.memoryCache.clear();
+    this.memoryCacheSizes.clear();
+    this.memoryCacheBytes = 0;
     this.tagMap.clear();
     this.reverseTagMap.clear();
     this.hits = 0;

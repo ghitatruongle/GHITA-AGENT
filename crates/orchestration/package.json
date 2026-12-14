@@ -1,0 +1,10 @@
+{
+  "name": "@ghita/orchestration-native",
+  "version": "0.0.1",
+  "private": true,
+  "description": "ghita-orchestration napi addon (GĐ3 T4) — journal + deterministic replay, drained by the Node sidecar behind GHITA_ORCH=native",
+  "napi": {
+    "name": "orchestration",
+    "triples": {}
+  }
+}

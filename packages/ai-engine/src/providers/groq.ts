@@ -61,7 +61,7 @@ export class GroqProvider extends BaseProvider {
           samplingExtras: true,
         }),
       ),
-      signal: options?.signal,
+      signal: this.getFetchSignal(options),
     });
 
     if (!response.ok) {
@@ -113,7 +113,7 @@ export class GroqProvider extends BaseProvider {
           stream: true,
         }),
       ),
-      signal: options?.signal,
+      signal: this.getFetchSignal(options),
     });
 
     if (!response.ok) {

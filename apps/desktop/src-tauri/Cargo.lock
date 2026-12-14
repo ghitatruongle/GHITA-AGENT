@@ -1643,7 +1643,7 @@ dependencies = [
 
 [[package]]
 name = "ghita-coding-agent"
-version = "0.0.2-alpha"
+version = "0.0.2-beta"
 dependencies = [
  "base64 0.22.1",
  "bytes",
@@ -1677,7 +1677,7 @@ dependencies = [
 
 [[package]]
 name = "ghita-pty"
-version = "0.0.2-alpha"
+version = "0.0.2-beta"
 dependencies = [
  "dashmap",
  "libc",

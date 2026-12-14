@@ -62,6 +62,20 @@ export function useWebViewPanel() {
       .catch((err) => console.warn('[WebViewPanel] get_proxy_status failed:', err));
   }, []);
 
+  // Stop the local preview proxy when the panel goes away. Without this the
+  // proxy started by `ensureProxy` kept listening on 127.0.0.1 for the rest of
+  // the session — `stop_proxy` existed in Rust but nothing ever called it.
+  useEffect(
+    () => () => {
+      if (proxyPortRef.current) {
+        void invoke('stop_proxy').catch(() => {
+          // Already stopped, or the window is closing mid-IPC — nothing to do.
+        });
+      }
+    },
+    [],
+  );
+
   const navigateTo = useCallback(
     async (rawUrl: string) => {
       const normalizedUrl = normalizeUrl(rawUrl);

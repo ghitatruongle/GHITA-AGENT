@@ -54,7 +54,12 @@ describe('supply-chain scan', () => {
 
 describe('trust tiers', () => {
   it('quarantines on malicious scan and keeps trusted levels', () => {
-    expect(evaluateTrust({ level: 'trusted' }, { scanVerdict: 'clean' }).level).toBe('trusted');
+    // A signature is required for the trusted tier to hold (fail-closed):
+    // a bare policy claim with no signature downgrades to community.
+    expect(
+      evaluateTrust({ level: 'trusted' }, { scanVerdict: 'clean', signature: 'sig' }).level,
+    ).toBe('trusted');
+    expect(evaluateTrust({ level: 'trusted' }, { scanVerdict: 'clean' }).level).toBe('community');
     expect(evaluateTrust({ level: 'trusted' }, { scanVerdict: 'malicious' }).level).toBe(
       'quarantined',
     );

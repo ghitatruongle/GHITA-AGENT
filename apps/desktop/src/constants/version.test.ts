@@ -28,10 +28,20 @@ describe('APP_VERSION single source (H1)', () => {
     expect(splash).toContain(`>${APP_VERSION_LABEL}</div>`);
   });
 
-  it('cả 6 i18n dùng APP_VERSION_LABEL', () => {
+  it('cả 6 i18n dùng placeholder APP_VERSION (không version cứng)', () => {
+    // Từ v0.0.2-alpha, dictionary là JSON ở packages/i18n/src/locales và
+    // app.version phải là placeholder; context.tsx thay bằng APP_VERSION_LABEL.
+    const repoRoot = join(desktopRoot, '..', '..');
     for (const loc of ['en', 'vi', 'zh', 'ja', 'ko', 'ru']) {
-      const s = readFileSync(join(desktopRoot, 'src', 'i18n', `${loc}.ts`), 'utf8');
-      expect(s).toContain('version: APP_VERSION_LABEL');
+      const dict = JSON.parse(
+        readFileSync(join(repoRoot, 'packages', 'i18n', 'src', 'locales', `${loc}.json`), 'utf8'),
+      ) as { app: { version: string } };
+      expect(dict.app.version).toBe('{{APP_VERSION}}');
     }
+  });
+
+  it('I18nProvider tiêm APP_VERSION_LABEL vào dictionaries', () => {
+    const context = readFileSync(join(desktopRoot, 'src', 'i18n', 'context.tsx'), 'utf8');
+    expect(context).toContain('loadDictionaries(APP_VERSION_LABEL)');
   });
 });

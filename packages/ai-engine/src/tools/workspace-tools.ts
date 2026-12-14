@@ -462,6 +462,54 @@ export async function grepSearch(args: { query: string }): Promise<string> {
   return JSON.stringify(matches.slice(0, 50), null, 2); // Cap matches at 50 to prevent context bloating
 }
 
+// T2-H6: hard cap on bytes accumulated per command-output stream (the PTY
+// merged stream, and spawn stdout/stderr each). Basis: READ_FILE_MAX_BYTES
+// above (5 MiB) is this file's existing per-payload ceiling, and command
+// output lands in the same model context — so the same bound applies.
+// Past the cap we keep the FIRST bytes, stop accumulating, but keep
+// draining the stream so the child never blocks on a full pipe; the
+// truncation marker mirrors LIST_DIR_MAX_ENTRIES' "[Truncated at …]" suffix.
+const COMMAND_OUTPUT_MAX_BYTES = 5 * 1024 * 1024;
+const COMMAND_OUTPUT_TRUNCATION_MARKER =
+  `\n[Output truncated at ${COMMAND_OUTPUT_MAX_BYTES} bytes — remaining output was drained and discarded.]`;
+
+interface CappedOutputAccumulator {
+  text: string;
+  bytes: number;
+  truncated: boolean;
+}
+
+function createCappedOutputAccumulator(): CappedOutputAccumulator {
+  return { text: '', bytes: 0, truncated: false };
+}
+
+/**
+ * Append `chunk` while under the cap; past it, drop the data but still
+ * consume the chunk (callers always invoke this per chunk, so the stream
+ * keeps draining). Byte-exact below the cap; a multi-byte char split at
+ * the boundary renders as U+FFFD, acceptable in a truncated tail.
+ */
+function appendCappedOutput(acc: CappedOutputAccumulator, chunk: string): void {
+  if (acc.bytes >= COMMAND_OUTPUT_MAX_BYTES) {
+    if (chunk.length > 0) acc.truncated = true;
+    return;
+  }
+  const room = COMMAND_OUTPUT_MAX_BYTES - acc.bytes;
+  const bytes = Buffer.from(chunk, 'utf8');
+  if (bytes.length <= room) {
+    acc.text += chunk;
+    acc.bytes += bytes.length;
+  } else {
+    acc.text += bytes.subarray(0, room).toString('utf8');
+    acc.bytes = COMMAND_OUTPUT_MAX_BYTES;
+    acc.truncated = true;
+  }
+}
+
+function cappedOutputSuffix(acc: CappedOutputAccumulator): string {
+  return acc.truncated ? COMMAND_OUTPUT_TRUNCATION_MARKER : '';
+}
+
 /**
  * 6a. run_command stream mode via the ghita-pty native addon (Track R1 P3)
  *
@@ -494,7 +542,7 @@ async function runViaPty(command: string, cwd: string, timeout: number): Promise
   const isWin = process.platform === 'win32';
 
   return new Promise<string | null>((resolve) => {
-    let output = '';
+    const outputAcc = createCappedOutputAccumulator();
     let settled = false;
     let timedOut = false;
     let exitCode: number | null = null;
@@ -511,7 +559,7 @@ async function runViaPty(command: string, cwd: string, timeout: number): Promise
       for (const timer of timers) clearTimeout(timer);
       globalThis.ghitaActivePtyKills?.delete(id);
       let result = '';
-      if (output) result += `${output}\n`;
+      if (outputAcc.text) result += `${outputAcc.text}${cappedOutputSuffix(outputAcc)}\n`;
       if (timedOut) {
         result += `ERROR: Command timed out after ${timeout}ms`;
       } else if (exitCode !== 0) {
@@ -551,7 +599,9 @@ async function runViaPty(command: string, cwd: string, timeout: number): Promise
         120,
         40,
         (_pid, chunk) => {
-          output += chunk;
+          // Accumulation is capped (T2-H6); the listener still receives every
+          // chunk, and onData keeps firing so the PTY stream always drains.
+          appendCappedOutput(outputAcc, chunk);
           const handler = globalThis.commandStreamHandler;
           if (typeof handler === 'function') {
             try {
@@ -578,6 +628,95 @@ async function runViaPty(command: string, cwd: string, timeout: number): Promise
     // regardless after a grace window so the tool never hangs.
     timers.push(setTimeout(() => finish(), timeout + 10_000));
   });
+}
+
+/**
+ * Split a command string into argv honoring single/double quotes, ported from
+ * `splitCommandArgv` in packages/skills/src/node.ts (đợt vá 3) — kept local
+ * because that helper is private to the skills package. Returns null when
+ * quoting is unbalanced or the string is empty.
+ *
+ * Limitation vs a real shell: inside double quotes, `\x` escapes only `"` and
+ * `\`; other backslash sequences are kept verbatim (Windows paths survive).
+ * Outside quotes a backslash is a literal character.
+ */
+function splitCommandArgv(command: string): string[] | null {
+  const tokens: string[] = [];
+  let current = '';
+  let hasCurrent = false;
+  let quoteChar: '"' | "'" | null = null;
+
+  for (let i = 0; i < command.length; i++) {
+    const ch = command[i]!;
+    if (quoteChar === "'") {
+      if (ch === "'") quoteChar = null;
+      else current += ch;
+      continue;
+    }
+    if (quoteChar === '"') {
+      if (ch === '"') {
+        quoteChar = null;
+      } else if (ch === '\\' && (command[i + 1] === '"' || command[i + 1] === '\\')) {
+        current += command[++i];
+      } else {
+        current += ch;
+      }
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quoteChar = ch;
+      hasCurrent = true;
+    } else if (/\s/.test(ch)) {
+      if (hasCurrent) {
+        tokens.push(current);
+        current = '';
+        hasCurrent = false;
+      }
+    } else {
+      current += ch;
+      hasCurrent = true;
+    }
+  }
+
+  if (quoteChar !== null) return null;
+  if (hasCurrent) tokens.push(current);
+  return tokens.length > 0 ? tokens : null;
+}
+
+/**
+ * True when a shell operator appears OUTSIDE quotes: `|`, `>`, `<`, `&`, `;`,
+ * backtick, `$()`/`$(` and newline. Such commands genuinely need a shell
+ * (pipe/redirect/chain/substitution) and stay on the shell spawn below.
+ */
+function hasUnquotedShellOperator(command: string): boolean {
+  let quoteChar: '"' | "'" | null = null;
+  for (let i = 0; i < command.length; i++) {
+    const ch = command[i]!;
+    if (quoteChar === "'") {
+      if (ch === "'") quoteChar = null;
+      continue;
+    }
+    if (quoteChar === '"') {
+      if (ch === '\\' && (command[i + 1] === '"' || command[i + 1] === '\\')) {
+        i++; // `\"` and `\\` stay inside the quoted string
+      } else if (ch === '"') {
+        quoteChar = null;
+      } else if (ch === '`' || (ch === '$' && command[i + 1] === '(')) {
+        return true; // substitution still happens inside "..." in real shells
+      }
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quoteChar = ch;
+    } else if (ch === '`' || ch === '\n' || ch === '\r') {
+      return true;
+    } else if ('|><&;'.includes(ch)) {
+      return true;
+    } else if (ch === '$' && command[i + 1] === '(') {
+      return true;
+    }
+  }
+  return false;
 }
 
 /**
@@ -626,12 +765,75 @@ export async function runCommand(args: { command: string; timeoutMs?: number }):
     }
   }
 
-  // This tool intentionally supports terminal syntax such as pipes, redirects,
-  // && and ||. Execute the complete string in one audited shell invocation;
-  // tokenizing and spawning only the first executable silently skipped the
-  // remainder of compound commands.
-  const spawnCmd = process.platform === 'win32' ? process.env['ComSpec'] || 'cmd.exe' : '/bin/sh';
-  const spawnArgs = process.platform === 'win32' ? ['/d', '/s', '/c', command] : ['-c', command];
+  // Dispatch (đợt vá 5), ported from packages/skills/src/node.ts (đợt vá 3):
+  // on win32 the legacy ComSpec `/d /s /c <command>` spawn is broken by
+  // libuv's argv quoting whenever the command contains a double quote — the
+  // whole string gets wrapped into one quoted argv for cmd.exe, which then
+  // silently exits 0 without running anything (probe-verified on Node 24;
+  // `spawn(command, {shell:true})` and `['/c', command]` misbehave the same
+  // way, while `['/d','/s','/c', command]` is verified to run quote-free
+  // commands, and a plain argv spawn `spawn('node', ['-e', script])` is
+  // verified to run verbatim, `;` inside string literals included).
+  //
+  // So: when the command needs no shell (no operator outside quotes and the
+  // string splits cleanly honoring quotes), spawn it as plain argv — program
+  // is argv[0], the rest are args, cwd stays the sandbox. When it genuinely
+  // needs a shell (pipe/redirect/&&/||/substitution, or unbalanced quotes),
+  // keep the complete string in one audited shell invocation — tokenizing
+  // and spawning only the first executable would silently skip the remainder
+  // of compound commands. The shell branch keeps the verified
+  // `['/d','/s','/c', command]` form on win32 (correct for the quote-free
+  // commands that reach it) and `/bin/sh -c` on POSIX.
+  //
+  // Edge cases, decided deliberately:
+  // - `$VAR` / `%VAR%` inside double quotes: a real shell would expand them;
+  //   the argv path passes them literally. `$(...)`/backtick substitution
+  //   inside quotes still routes to the shell via hasUnquotedShellOperator,
+  //   but plain variable expansion does not — commands relying on it are a
+  //   known argv-path limitation (accepted: correctness of running at all
+  //   beats silent no-op; POSIX callers may still use the shell via an
+  //   explicit `sh -c '...'`).
+  // - `;` inside single quotes: hasUnquotedShellOperator ignores it and
+  //   splitCommandArgv keeps it inside the token, so e.g.
+  //   `node -e '...;...'` runs as ONE program with the `;` intact in the
+  //   script argument — exactly what a shell would do, without cmd.exe
+  //   ever seeing it. A bare `;` outside quotes routes to the shell branch
+  //   (POSIX runs the chain; cmd.exe treats `;` as an argument char, the
+  //   same legacy behaviour as before this patch).
+  // - Unbalanced quotes: splitCommandArgv returns null → shell branch,
+  //   unchanged from before (the shell reports the syntax error itself).
+  // - win32 quote-free commands (incl. cmd.exe builtins like `echo`/`dir`,
+  //   which have no executable for an argv spawn to run) keep the shell
+  //   path: `['/d','/s','/c', command]` runs them correctly and libuv
+  //   quoting never comes into play without a `"` in the string. Routing
+  //   them to argv would turn working `echo ...` into ENOENT — a
+  //   regression locked by workspace-tools.pty-stream.test.ts buffered
+  //   cases. The argv branch exists for exactly the broken case: a `"`
+  //   somewhere in the command. A quoted builtin like `echo "hi"` still
+  //   has no executable to spawn, so it fails loudly (ENOENT through the
+  //   'error' handler below) instead of the old silent empty exit 0 —
+  //   loud failure beats false success. POSIX is unaffected either way:
+  //   /bin/echo etc. resolve as argv[0].)
+  // - timeout / killSignal / hardKillTimer below are untouched: the argv
+  //   child gets the same options object as the shell child did.
+  const argv = splitCommandArgv(command);
+  const useArgvSpawn =
+    argv !== null &&
+    !hasUnquotedShellOperator(command) &&
+    // win32: only the quote-bearing form is broken on the shell path (and
+    // only it needs argv); quote-free commands run fine under cmd.exe,
+    // builtins included — keep them there.
+    (process.platform !== 'win32' || command.includes('"') || command.includes("'"));
+  const spawnCmd = useArgvSpawn
+    ? argv[0]!
+    : process.platform === 'win32'
+      ? process.env['ComSpec'] || 'cmd.exe'
+      : '/bin/sh';
+  const spawnArgs = useArgvSpawn
+    ? argv.slice(1)
+    : process.platform === 'win32'
+      ? ['/d', '/s', '/c', command]
+      : ['-c', command];
 
   return new Promise((resolve) => {
     const child = spawn(spawnCmd, spawnArgs, {
@@ -662,28 +864,31 @@ export async function runCommand(args: { command: string; timeoutMs?: number }):
       .__activeChildProcs;
     const emitter = child as unknown as NodeJS.EventEmitter;
     if (registry) registry.add(emitter);
-    let stdout = '';
-    let stderr = '';
+    const stdoutAcc = createCappedOutputAccumulator();
+    const stderrAcc = createCappedOutputAccumulator();
+    // Handlers stay attached for the child's whole life even past the cap:
+    // appendCappedOutput drops the bytes, the pipe keeps draining (T2-H6).
     (child.stdout as unknown as NodeJS.ReadableStream)?.on('data', (d: Buffer) => {
-      stdout += d.toString();
+      appendCappedOutput(stdoutAcc, d.toString());
     });
     (child.stderr as unknown as NodeJS.ReadableStream)?.on('data', (d: Buffer) => {
-      stderr += d.toString();
+      appendCappedOutput(stderrAcc, d.toString());
     });
+    const renderOutput = (): string => {
+      let output = '';
+      if (stdoutAcc.text) output += `STDOUT:\n${stdoutAcc.text}${cappedOutputSuffix(stdoutAcc)}\n`;
+      if (stderrAcc.text) output += `STDERR:\n${stderrAcc.text}${cappedOutputSuffix(stderrAcc)}\n`;
+      return output;
+    };
     emitter.on('error', (error: Error) => {
       clearTimeout(hardKillTimer);
       if (registry) registry.delete(emitter);
-      let output = '';
-      if (stdout) output += `STDOUT:\n${stdout}\n`;
-      if (stderr) output += `STDERR:\n${stderr}\n`;
-      return resolve(`${output}ERROR: Command failed: ${error.message}`);
+      return resolve(`${renderOutput()}ERROR: Command failed: ${error.message}`);
     });
     emitter.on('close', (code: number | null) => {
       clearTimeout(hardKillTimer);
       if (registry) registry.delete(emitter);
-      let output = '';
-      if (stdout) output += `STDOUT:\n${stdout}\n`;
-      if (stderr) output += `STDERR:\n${stderr}\n`;
+      let output = renderOutput();
       if (code !== 0) {
         return resolve(`${output}ERROR: Command failed with code ${code}`);
       }

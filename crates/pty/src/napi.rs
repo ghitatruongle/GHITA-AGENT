@@ -13,7 +13,6 @@
 #![allow(dead_code)]
 
 use crate::{PtyEventSink, PtyExitStatus, PtyManager, SpawnOptions};
-use napi::bindgen_prelude::*;
 use napi::threadsafe_function::{
     ErrorStrategy, ThreadSafeCallContext, ThreadsafeFunction, ThreadsafeFunctionCallMode,
 };
@@ -98,7 +97,7 @@ fn unknown_from_option_i32(
 #[napi]
 #[allow(clippy::too_many_arguments)]
 pub fn pty_spawn(
-    env: &Env,
+    env: Env,
     id: String,
     command: String,
     args: Vec<String>,
@@ -118,7 +117,7 @@ pub fn pty_spawn(
     let mut on_data_tsfn = on_data_tsfn;
     // Do not keep the Node event loop alive just because a PTY is open —
     // the sidecar must be able to exit naturally.
-    on_data_tsfn.unref(env)?;
+    on_data_tsfn.unref(&env)?;
 
     let on_exit_tsfn: ThreadsafeFunction<(String, Option<i32>, Option<i32>), ErrorStrategy::Fatal> =
         on_exit
@@ -132,7 +131,7 @@ pub fn pty_spawn(
                 },
             )?;
     let mut on_exit_tsfn = on_exit_tsfn;
-    on_exit_tsfn.unref(env)?;
+    on_exit_tsfn.unref(&env)?;
 
     let opts = SpawnOptions {
         shell: command,
@@ -142,6 +141,7 @@ pub fn pty_spawn(
         rows: rows.map(|r| r as u16).unwrap_or(24),
         pixel_width: 0,
         pixel_height: 0,
+        env: None,
     };
     let info = manager()
         .spawn(&id, opts, Arc::new(NapiSink { on_data: on_data_tsfn, on_exit: on_exit_tsfn }))

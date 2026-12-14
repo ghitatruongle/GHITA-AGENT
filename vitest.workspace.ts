@@ -17,7 +17,6 @@ const commonAliases = {
   '@ghita/code-graph': path.resolve(__dirname, 'packages/code-graph/src/index.ts'),
   '@ghita/ingest': path.resolve(__dirname, 'packages/ingest/src/index.ts'),
   '@ghita/marketplace': path.resolve(__dirname, 'packages/marketplace/src/index.ts'),
-  '@ghita/relay-server': path.resolve(__dirname, 'packages/relay-server/src/index.ts'),
   '@ghita/browser-control': path.resolve(__dirname, 'packages/browser-control/src/index.ts'),
   '@ghita/computer-use': path.resolve(__dirname, 'packages/computer-use/src/index.ts'),
   '@ghita/quotas': path.resolve(__dirname, 'packages/quotas/src/index.ts'),

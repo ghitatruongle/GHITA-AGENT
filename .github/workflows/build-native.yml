@@ -56,7 +56,7 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@master
         with:
-          toolchain: "1.99.0"
+          toolchain: '1.99.0'
 
       - name: Install pnpm deps
         run: pnpm install --frozen-lockfile
@@ -81,6 +81,9 @@ jobs:
 
       - name: Native benchmarks
         run: node scripts/bench-native.mjs --json
+
+      - name: Unified benchmark (JS + native, same build, min-of-9)
+        run: node scripts/bench-unified.mjs --json
 
       # CPU regression gate (JS probes vs docs/perf-baseline.json, >10% fails).
       # continue-on-error on push: the sub-15ms probes swing up to +80% between

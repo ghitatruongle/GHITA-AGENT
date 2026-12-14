@@ -15,11 +15,19 @@
 use dashmap::DashMap;
 use portable_pty::{CommandBuilder, MasterPty, PtySize};
 use std::io::{Read, Write};
+use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, Mutex};
 
 // Windows-only helpers (kill-tree, commandline escape) — ported from node-pty.
 #[cfg(target_os = "windows")]
 pub mod windows;
+
+// napi bindings (`--features addon`). Without this declaration the file is
+// never compiled, so the produced `.node` is a plain cdylib with no
+// `napi_register_module_v1` export — `require()` fails with "Module did not
+// self-register" and native-bridge silently falls back to the TS path.
+#[cfg(feature = "addon")]
+mod napi;
 
 // ---------------------------------------------------------------------------
 // Public types
@@ -80,6 +88,10 @@ pub struct SpawnOptions {
     /// Pixel size hints (used by Unix TIOCSWINSZ; ConPTY ignores them).
     pub pixel_width: u16,
     pub pixel_height: u16,
+    /// Extra environment variables for the child. Filtered through
+    /// [`is_safe_env_key`]: anything that looks like a credential is dropped
+    /// even when the caller asks for it.
+    pub env: Option<std::collections::HashMap<String, String>>,
 }
 
 // ---------------------------------------------------------------------------
@@ -107,6 +119,37 @@ struct PtySession {
     /// right after spawn — the PID-reuse race guard for kill-tree.
     #[allow(dead_code)]
     pid_start_time: Option<u64>,
+    /// Last-activity timestamp (epoch ms) shared with the reader thread's
+    /// idle watchdog. The reader stores on output; `PtyManager::write`
+    /// stores on user input — without the latter, a shell sitting at a prompt
+    /// waiting for input looks "hung" and is killed after IDLE_LIMIT with no
+    /// output ever having reset the clock (T1-H1). Cloned into `drain::Env`
+    /// at spawn so reader + watchdog + write path all hit the same slot.
+    last_activity_ms: Arc<AtomicU64>,
+}
+
+/// Current wall-clock time as epoch milliseconds (0 before the epoch).
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// Idle-watchdog threshold: a session with no output AND no user input for
+/// this long is treated as a hung shell and killed (audit src-tauri #1).
+const IDLE_LIMIT: std::time::Duration = std::time::Duration::from_secs(120);
+
+/// Milliseconds the session has been silent given a last-activity stamp.
+/// Pure (saturating) so the watchdog decision is unit-testable without
+/// waiting out the real 120 s limit.
+fn idle_for_ms(last_ms: u64, now: u64) -> u64 {
+    now.saturating_sub(last_ms)
+}
+
+/// True when the session has exceeded `limit_ms` of silence.
+fn is_idle_expired(last_ms: u64, now: u64, limit_ms: u64) -> bool {
+    idle_for_ms(last_ms, now) > limit_ms
 }
 
 // ---------------------------------------------------------------------------
@@ -166,6 +209,21 @@ impl PtyManager {
         // Build command
         let mut cmd = CommandBuilder::new(&opts.shell);
         cmd.cwd(&work_dir);
+        // The shell must not inherit GHITA's own environment: the parent holds
+        // the session token and any provider keys, and a terminal is exactly
+        // the place a user (or an injected command) would go looking for them.
+        // Start from a clean slate and re-add only what a shell needs to work.
+        cmd.env_clear();
+        for (key, value) in shell_environment() {
+            cmd.env(key, value);
+        }
+        if let Some(extra) = opts.env.as_ref() {
+            for (key, value) in extra {
+                if is_safe_env_key(key) {
+                    cmd.env(key, value);
+                }
+            }
+        }
         for arg in &opts.args {
             cmd.arg(arg);
         }
@@ -208,6 +266,10 @@ impl PtyManager {
             *generation
         };
 
+        // One last-activity slot shared by the session (write path), the
+        // reader thread (output path) and its idle watchdog.
+        let last_activity_ms = Arc::new(AtomicU64::new(now_ms()));
+
         self.sessions.insert(
             id.to_string(),
             Mutex::new(PtySession {
@@ -219,6 +281,7 @@ impl PtyManager {
                 writer,
                 generation: current_gen,
                 pid_start_time,
+                last_activity_ms: last_activity_ms.clone(),
             }),
         );
 
@@ -242,6 +305,7 @@ impl PtyManager {
                         child_for_reader,
                         session_id,
                         reader_gen,
+                        last_activity_ms: last_activity_ms.clone(),
                     },
                 );
             })
@@ -274,6 +338,11 @@ impl PtyManager {
                 .write_all(data.as_bytes())
                 .map_err(|e| format!("Write failed: {e}"))?;
             s.writer.flush().map_err(|e| format!("Flush failed: {e}"))?;
+            // User input counts as activity (T1-H1): reset the idle watchdog
+            // clock so a shell sitting at a prompt waiting for input is not
+            // killed as "hung" 120 s after its last output.
+            s.last_activity_ms
+                .store(now_ms(), std::sync::atomic::Ordering::Relaxed);
             Ok(())
         } else {
             Err(format!("Terminal session '{id}' not found"))
@@ -397,6 +466,7 @@ impl PtyManager {
 mod drain {
     use super::{PtyEventSink, PtySession};
     use dashmap::DashMap;
+    use std::sync::atomic::AtomicU64;
     use std::sync::{Arc, Mutex};
 
     pub struct Env {
@@ -406,6 +476,9 @@ mod drain {
         pub child_for_reader: Arc<Mutex<Box<dyn portable_pty::Child + Send>>>,
         pub session_id: String,
         pub reader_gen: u64,
+        /// Shared last-activity slot (epoch ms): the same `Arc` the session
+        /// stores, so `PtyManager::write` resets the watchdog clock too.
+        pub last_activity_ms: Arc<AtomicU64>,
     }
 }
 
@@ -439,6 +512,7 @@ fn drain_reader(reader: &mut Box<dyn Read + Send>, env: &mut drain::Env) {
         child_for_reader,
         session_id,
         reader_gen,
+        last_activity_ms,
     } = env;
 
     let sink = sink.clone();
@@ -465,15 +539,53 @@ fn drain_reader(reader: &mut Box<dyn Read + Send>, env: &mut drain::Env) {
     const FLUSH_THRESHOLD: usize = 8192;
     const FLUSH_INTERVAL: std::time::Duration = std::time::Duration::from_millis(16);
 
-    // Idle-kill safeguard: if the shell stays silent for IDLE_LOG_AFTER
-    // we still continue reading (the previous loop only exited on
-    // EOF or read error, which left zombie threads alive for shells
-    // that never explicitly close their stdout — e.g. some PowerShell
-    // host configurations). We do not abort the thread; we just
-    // track last activity for diagnostics.
-    #[allow(unused_assignments)] // initializer is overwritten before read in Ok(n) path
-    let mut last_activity = std::time::Instant::now();
-    const IDLE_LOG_AFTER: std::time::Duration = std::time::Duration::from_secs(120);
+    // Idle-kill safeguard (audit src-tauri #1): the previous inline check sat
+    // AFTER the blocking `reader.read()`, so a hung shell — read() never
+    // returns — was never killed, leaking the child process + reader thread
+    // forever. The check now lives in an independent WATCHDOG thread that polls
+    // a shared last-activity timestamp and kills the child after IDLE_LIMIT of
+    // silence, regardless of whether read() is blocked. Killing the child
+    // closes the PTY, so read() unblocks (EOF/err) and the reader loop exits
+    // through its normal flush + cleanup + on_exit path.
+    let idle_limit_ms = IDLE_LIMIT.as_millis() as u64;
+    // `last_activity_ms` comes from `env` — the exact slot `PtySession`
+    // stores, so user input via `PtyManager::write` (T1-H1) resets the
+    // watchdog clock just like fresh output does below.
+    let reader_done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    {
+        let last_activity_ms = last_activity_ms.clone();
+        let reader_done = reader_done.clone();
+        let child_for_wd = child_for_reader.clone();
+        let wd_session_id = session_id.clone();
+        std::thread::Builder::new()
+            .name(format!("pty-idle-watchdog-{session_id}"))
+            .spawn(move || {
+                loop {
+                    if reader_done.load(std::sync::atomic::Ordering::Relaxed) {
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_secs(1));
+                    if reader_done.load(std::sync::atomic::Ordering::Relaxed) {
+                        break;
+                    }
+                    let last = last_activity_ms.load(std::sync::atomic::Ordering::Relaxed);
+                    let idle_ms = idle_for_ms(last, now_ms());
+                    if is_idle_expired(last, now_ms(), idle_limit_ms) {
+                        eprintln!(
+                            "[pty] session {wd_session_id} idle for {}s — watchdog killing hung shell",
+                            idle_ms / 1000
+                        );
+                        if let Ok(mut child) = child_for_wd.lock() {
+                            let _ = child.kill();
+                        }
+                        break;
+                    }
+                }
+            })
+            .ok();
+        // Watchdog is best-effort: if the thread could not spawn, behaviour
+        // degrades to the pre-fix state (no idle kill) but never panics.
+    }
 
     // Helper: flush the output buffer to the sink.
     //
@@ -537,7 +649,7 @@ fn drain_reader(reader: &mut Box<dyn Read + Send>, env: &mut drain::Env) {
                 break;
             }
             Ok(n) => {
-                last_activity = std::time::Instant::now();
+                last_activity_ms.store(now_ms(), std::sync::atomic::Ordering::Relaxed);
                 out_buf.extend_from_slice(&buf[..n]);
                 // Flush when buffer is large enough or enough time has passed
                 let elapsed = last_flush.elapsed();
@@ -566,21 +678,10 @@ fn drain_reader(reader: &mut Box<dyn Read + Send>, env: &mut drain::Env) {
                 break;
             }
         }
-        // Periodic idle warning (does not kill the thread)
-        let idle_for = last_activity.elapsed();
-        if idle_for > IDLE_LOG_AFTER {
-            eprintln!(
-                "[pty] session {session_id} idle for {}s — still waiting for EOF",
-                idle_for.as_secs()
-            );
-            // Reset so we don't spam the log
-            let now = std::time::Instant::now();
-            last_activity = now;
-            // Touch the value so the compiler does not flag the
-            // assignment as unused (it is read on the next iteration).
-            std::hint::black_box(&last_activity);
-        }
     }
+    // Signal the idle watchdog to stop: the reader has finished (child exited,
+    // or the watchdog killed a hung shell and read() unblocked).
+    reader_done.store(true, std::sync::atomic::Ordering::Relaxed);
 
     // Reader finished — wait for child exit using the Arc clone.
     // We deliberately do NOT hold the PtySession lock during the
@@ -669,6 +770,81 @@ pub fn default_cwd(cwd: Option<String>) -> String {
                 .map(|p| p.display().to_string())
                 .unwrap_or_default()
         })
+}
+
+/// Environment variables a child shell legitimately needs to function.
+/// Everything else in GHITA's process environment (session tokens, provider
+/// API keys, proxy credentials) is deliberately not inherited.
+const SHELL_ENV_ALLOWLIST: &[&str] = &[
+    "HOME",
+    "USERPROFILE",
+    "USERNAME",
+    "USER",
+    "LOGNAME",
+    "PATH",
+    "PATHEXT",
+    "SHELL",
+    "TERM",
+    "TERM_PROGRAM",
+    "LANG",
+    "LC_ALL",
+    "LC_CTYPE",
+    "TZ",
+    "TMPDIR",
+    "TEMP",
+    "TMP",
+    "SYSTEMROOT",
+    "SYSTEMDRIVE",
+    "WINDIR",
+    "COMSPEC",
+    "APPDATA",
+    "LOCALAPPDATA",
+    "PROGRAMDATA",
+    "PROGRAMFILES",
+    "PROGRAMFILES(X86)",
+    "PROGRAMW6432",
+    "COMMONPROGRAMFILES",
+    "HOMEDRIVE",
+    "HOMEPATH",
+    "OS",
+    "PROCESSOR_ARCHITECTURE",
+    "NUMBER_OF_PROCESSORS",
+    "DISPLAY",
+    "XDG_RUNTIME_DIR",
+    "XDG_CONFIG_HOME",
+];
+
+/// Substrings that mark a variable as credential material regardless of the
+/// allowlist above.
+const SECRET_ENV_MARKERS: &[&str] = &[
+    "TOKEN",
+    "SECRET",
+    "PASSWORD",
+    "PASSWD",
+    "CREDENTIAL",
+    "API_KEY",
+    "APIKEY",
+    "PRIVATE_KEY",
+    "SESSION",
+    "AUTH",
+    "COOKIE",
+];
+
+/// True when an environment variable name is safe to hand to a child shell.
+pub fn is_safe_env_key(key: &str) -> bool {
+    let upper = key.to_ascii_uppercase();
+    if SECRET_ENV_MARKERS.iter().any(|m| upper.contains(m)) {
+        return false;
+    }
+    SHELL_ENV_ALLOWLIST.contains(&upper.as_str())
+}
+
+/// The allowlisted subset of GHITA's own environment, captured once per spawn.
+fn shell_environment() -> Vec<(String, String)> {
+    SHELL_ENV_ALLOWLIST
+        .iter()
+        .filter_map(|key| std::env::var(key).ok().map(|value| ((*key).to_string(), value)))
+        .collect()
 }
 
 /// Filter out xterm.js focus events that are not real user input.
@@ -816,6 +992,103 @@ mod tests {
         let mgr = PtyManager::new();
         // Should not panic
         mgr.kill_session("nonexistent_id");
+    }
+
+    // --- Idle watchdog vs user input (T1-H1) ---
+    //
+    // The production limit is 120 s, far too long for a unit test, so the
+    // watchdog decision is tested at the pure-helper level (backdated
+    // timestamps), and the write path is tested by asserting that
+    // `PtyManager::write` refreshes the same `last_activity_ms` slot the
+    // watchdog reads.
+
+    #[test]
+    fn test_watchdog_write_activity_prevents_idle_kill() {
+        let limit_ms = IDLE_LIMIT.as_millis() as u64;
+        let t0 = now_ms();
+        // Session whose only "activity" is user input at t0 (no output ever
+        // read): 1 s later it must NOT be considered expired...
+        let last_after_write = t0;
+        assert!(!is_idle_expired(last_after_write, t0 + 1_000, limit_ms));
+        // ...and it stays alive for the whole limit window after that write.
+        assert!(!is_idle_expired(last_after_write, t0 + limit_ms, limit_ms));
+    }
+
+    #[test]
+    fn test_watchdog_silent_session_still_expires() {
+        let limit_ms = IDLE_LIMIT.as_millis() as u64;
+        let t0 = now_ms();
+        // Completely silent session (no output, no input): the old behaviour
+        // is preserved — killed once silence exceeds the limit.
+        assert!(is_idle_expired(t0, t0 + limit_ms + 1, limit_ms));
+        // Saturation: a stamp "in the future" (clock step) never underflows.
+        assert_eq!(idle_for_ms(t0 + 10_000, t0), 0);
+        assert!(!is_idle_expired(t0 + 10_000, t0, limit_ms));
+    }
+
+    #[test]
+    fn test_manager_write_refreshes_shared_activity_slot() {
+        use std::sync::atomic::Ordering;
+
+        struct NullSink;
+        impl PtyEventSink for NullSink {
+            fn on_data(&self, _session_id: &str, _data: &str) {}
+            fn on_exit(&self, _session_id: &str, _status: PtyExitStatus) {}
+        }
+
+        let mgr = PtyManager::new();
+        let shell = if cfg!(target_os = "windows") {
+            "cmd.exe"
+        } else {
+            "sh"
+        };
+        mgr.spawn(
+            "watchdog_write_test",
+            SpawnOptions {
+                shell: shell.to_string(),
+                args: vec![],
+                cwd: None,
+                cols: 80,
+                rows: 24,
+                pixel_width: 0,
+                pixel_height: 0,
+                env: None,
+            },
+            Arc::new(NullSink),
+        )
+        .expect("spawn");
+
+        // Backdate the shared slot far past the idle limit — as if the shell
+        // had sat silent (no output) for ages. The watchdog would kill it on
+        // its next poll unless a write refreshes the stamp.
+        let slot = {
+            let entry = mgr.sessions.get("watchdog_write_test").expect("session");
+            let s = entry.lock().expect("session lock");
+            s.last_activity_ms.clone()
+        };
+        let stale = now_ms() - (IDLE_LIMIT.as_millis() as u64) - 5_000;
+        slot.store(stale, Ordering::Relaxed);
+        assert!(
+            is_idle_expired(slot.load(Ordering::Relaxed), now_ms(), IDLE_LIMIT.as_millis() as u64),
+            "precondition: backdated slot must look expired"
+        );
+
+        // A single user-input write (no command execution needed) refreshes it.
+        // Focus events are filtered out before touching the slot, so use a
+        // real keystroke byte.
+        mgr.write("watchdog_write_test", "x").expect("write");
+
+        let after = slot.load(Ordering::Relaxed);
+        assert!(
+            after >= stale + 1_000,
+            "write must refresh the activity stamp (stale={stale}, after={after})"
+        );
+        assert!(
+            !is_idle_expired(after, now_ms(), IDLE_LIMIT.as_millis() as u64),
+            "session must not be idle-expired right after a write"
+        );
+
+        mgr.kill_session("watchdog_write_test");
     }
 
     #[test]
@@ -978,6 +1251,7 @@ mod tests {
                     rows: 24,
                     pixel_width: 0,
                     pixel_height: 0,
+                    env: None,
                 },
                 Arc::new(MpscSink { tx }),
             )

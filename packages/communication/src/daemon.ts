@@ -64,7 +64,8 @@ export interface DaemonEventMap {
 
 const DEFAULT_CONFIG: DaemonConfig = {
   port: 8080,
-  host: '0.0.0.0',
+  // Loopback by default; LAN exposure is an explicit user opt-in.
+  host: '127.0.0.1',
   pairingTtlMs: 300_000,
   healthCheckIntervalMs: 30_000,
   autoRestartWorkers: true,

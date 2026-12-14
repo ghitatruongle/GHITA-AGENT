@@ -6,7 +6,14 @@ use napi_derive::napi;
 
 use crate::KvStore;
 
-#[napi]
+// JS export name is `GhitaStore` (the name every TS caller + index.d.ts
+// expects, e.g. native-bridge vecstore.ts). Without js_name the addon
+// exported `NativeStore`, so `new mod.GhitaStore(dbPath)` threw and callers
+// silently fell back to the JS path even when the addon was built.
+// NOTE: keeps the single export name `GhitaStore`; TS callers that probe
+// `NativeStore` (if any) must switch to `GhitaStore` — grep native-bridge
+// vecstore.ts + index.d.ts before rebuilding the addon.
+#[napi(js_name = "GhitaStore")]
 pub struct NativeStore {
     inner: KvStore,
 }
@@ -169,8 +176,9 @@ impl NativeStore {
 }
 
 // ---- T4 (v0.0.2-preview): vector store napi types -----------------------
-
-#[cfg(feature = "vec")]
+// Not gated on feature "vec": `vec_search` names VecHit in its signature
+// unconditionally, so the type must exist even in addon-only builds (where
+// the method returns an Err instead of calling the vec core).
 #[napi(object)]
 pub struct VecHit {
     pub id: String,

@@ -44,7 +44,7 @@ export class AnthropicProvider extends BaseProvider {
         'anthropic-version': '2023-06-01',
       },
       body: JSON.stringify(body),
-      signal: options?.signal,
+      signal: this.getFetchSignal(options),
     });
 
     if (!response.ok) {
@@ -100,7 +100,7 @@ export class AnthropicProvider extends BaseProvider {
         'anthropic-version': '2023-06-01',
       },
       body: JSON.stringify(body),
-      signal: options?.signal,
+      signal: this.getFetchSignal(options),
     });
 
     if (!response.ok) {

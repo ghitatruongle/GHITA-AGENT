@@ -1,6 +1,6 @@
 {
   "name": "@ghita/ai-engine",
-  "version": "0.0.2-alpha",
+  "version": "0.0.2-beta",
   "private": true,
   "sideEffects": false,
   "description": "AI multi-provider engine cho Ghita Agent",
@@ -14,7 +14,7 @@
     }
   },
   "scripts": {
-    "build": "tsc -b && node copy-proto.js",
+    "build": "tsc -b",
     "dev": "tsc -b --watch",
     "typecheck": "tsc --noEmit",
     "test": "cross-env NODE_OPTIONS='--experimental-vm-modules' vitest run",
@@ -26,9 +26,8 @@
   "dependencies": {
     "@ghita/agents": "workspace:*",
     "@ghita/native-bridge": "workspace:*",
+    "@ghita/security": "workspace:*",
     "@ghita/shared": "workspace:*",
-    "@grpc/grpc-js": "^1.14.7",
-    "@grpc/proto-loader": "^0.8.1",
     "better-sqlite3": "^12.10.0",
     "ws": "^8.21.0",
     "zod": "^4.6.6"

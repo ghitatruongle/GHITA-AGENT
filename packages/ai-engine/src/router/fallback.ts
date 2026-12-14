@@ -1,8 +1,17 @@
 /* eslint-disable @typescript-eslint/no-non-null-assertion -- non-null invariants are guaranteed by construction before access */
 
 // Exponential backoff, circuit breaker, and dynamic chain reordering
+//
+// Native-first: pure, deterministic decisions (circuit-breaker transitions,
+// backoff WITHOUT jitter, retryable-error classification, target scoring) are
+// delegated to the `routing` napi addon (crates/routing/src/napi.rs). TS keeps
+// all stateful/side-effecting work: the per-target health map, execute(fn),
+// sleep, Math.random jitter, and the onFailover/onCircuitOpen callbacks. Every
+// native call is wrapped in try/catch: addon absent or erroring → original JS
+// logic runs unchanged.
 
 import type { AIProviderType } from '@ghita/shared';
+import { loadNative } from '@ghita/native-bridge';
 
 // Circuit Breaker
 
@@ -128,6 +137,127 @@ interface TargetHealth {
   halfOpenSuccesses: number;
   lastFailureAt: number;
   lastSuccessAt: number;
+}
+
+// Native routing addon (crates/routing/src/napi.rs) — pure decision core
+//
+// JSON wire shapes mirror the Rust structs (snake_case). IMPORTANT: Rust
+// serializes CircuitStateKind::HalfOpen as "halfopen" (#[serde(rename_all =
+// "lowercase")]), NOT TS's 'half-open' — the converters below map between the
+// two spellings (verified against the staged addon binary).
+
+/** JS surface of the routing addon. All members optional: an older/absent
+ * addon degrades each call site to its JS fallback. */
+interface RoutingNativeLike {
+  /** Exponential backoff WITHOUT jitter: min(base * 2^attempt, max). */
+  routingCalculateBackoff?(attempt: number, baseDelayMs: number, maxDelayMs: number): number;
+  /** Retryable classification: retryable status substring, or timeout/network keyword. */
+  routingIsRetryableError?(message: string, retryableStatusesJson: string): boolean;
+  /** Composite target score: open ⇒ -1, else rate*0.7 + (weight/10)*0.3. */
+  routingTargetScore?(successRate: number, weight: number, circuitOpen: boolean): number;
+  /** Failure transition → JSON {state, fired}. */
+  routingCircuitOnFailure?(stateJson: string, nowMs: number, configJson: string): string;
+  /** Success transition → new CircuitBreakerState JSON. */
+  routingCircuitOnSuccess?(stateJson: string, configJson: string): string;
+  /** Open check → JSON {isOpen, state} (state may flip Open→HalfOpen; isOpen is camelCase). */
+  routingCheckCircuitOpen?(stateJson: string, nowMs: number): string;
+}
+
+// Audit T7 #2: positive-only cache (matches recommend.ts) — a transient
+// loadNative failure must not kill the native path for the process lifetime.
+let routingNative: RoutingNativeLike | null = null;
+
+function getRoutingNative(): RoutingNativeLike | null {
+  if (routingNative) return routingNative;
+  try {
+    const bridge = loadNative<RoutingNativeLike>(
+      'routing',
+      undefined as unknown as RoutingNativeLike,
+    );
+    if (bridge?.native && typeof bridge.impl === 'object') {
+      routingNative = bridge.impl;
+    }
+  } catch {
+    // addon absent/broken — re-probe next call
+  }
+  return routingNative;
+}
+
+/** Rust CircuitBreakerState (snake_case); circuit_state uses the serde
+ * lowercase spelling ('halfopen', not TS's 'half-open'). */
+interface NativeCircuitState {
+  consecutive_failures: number;
+  total_failures: number;
+  total_successes: number;
+  recent_results: boolean[];
+  circuit_state: 'closed' | 'open' | 'halfopen';
+  circuit_opened_until: number;
+  half_open_successes: number;
+}
+
+/** Rust CircuitBreakerConfig (snake_case). */
+interface NativeCircuitConfig {
+  failure_threshold: number;
+  open_duration_ms: number;
+  half_open_probes: number;
+  failure_rate_threshold: number;
+  minimum_requests: number;
+  success_window: number;
+}
+
+/** routingCircuitOnFailure result. */
+interface NativeFailureTransition {
+  state: NativeCircuitState;
+  fired: boolean;
+}
+
+/** routingCheckCircuitOpen result. */
+interface NativeCircuitOpenCheck {
+  isOpen: boolean;
+  state: NativeCircuitState;
+}
+
+/** Defensive shape check before writing a native-computed state into the
+ * health map (a malformed payload must fall back to JS, never corrupt state). */
+function isValidNativeCircuitState(s: unknown): s is NativeCircuitState {
+  if (typeof s !== 'object' || s === null) return false;
+  const o = s as Record<string, unknown>;
+  return (
+    typeof o.consecutive_failures === 'number' &&
+    typeof o.total_failures === 'number' &&
+    typeof o.total_successes === 'number' &&
+    Array.isArray(o.recent_results) &&
+    (o.circuit_state === 'closed' ||
+      o.circuit_state === 'open' ||
+      o.circuit_state === 'halfopen') &&
+    typeof o.circuit_opened_until === 'number' &&
+    typeof o.half_open_successes === 'number'
+  );
+}
+
+function toNativeCircuitState(h: TargetHealth): NativeCircuitState {
+  return {
+    consecutive_failures: h.consecutiveFailures,
+    total_failures: h.totalFailures,
+    total_successes: h.totalSuccesses,
+    recent_results: [...h.recentResults],
+    circuit_state: h.circuitState === 'half-open' ? 'halfopen' : h.circuitState,
+    circuit_opened_until: h.circuitOpenedUntil,
+    half_open_successes: h.halfOpenSuccesses,
+  };
+}
+
+/** Write a native-computed state back into the TS health map. Display-only
+ * lastFailureAt/lastSuccessAt are owned by TS (getCircuitStatus) and are NOT
+ * part of the Rust state — left untouched here. */
+function applyNativeCircuitState(h: TargetHealth, next: NativeCircuitState): void {
+  h.consecutiveFailures = next.consecutive_failures;
+  h.totalFailures = next.total_failures;
+  h.totalSuccesses = next.total_successes;
+  h.recentResults = [...next.recent_results];
+  h.circuitState = next.circuit_state === 'halfopen' ? 'half-open' : next.circuit_state;
+  h.halfOpenSuccesses = next.half_open_successes;
+  h.circuitOpenedUntil = next.circuit_opened_until;
 }
 
 // DynamicFallbackRouter
@@ -267,6 +397,15 @@ export class DynamicFallbackRouter {
     const h = this.health.get(targetId);
     if (!h) return false;
 
+    // Native-first: Rust evaluates the open window and may flip Open →
+    // HalfOpen (resetting probes); TS writes the new state back into the map.
+    const checked = this.nativeCheckCircuitOpen(h);
+    if (checked) {
+      applyNativeCircuitState(h, checked.state);
+      return checked.isOpen;
+    }
+
+    // ---- JS fallback (original logic; addon absent or errored) ----
     if (h.circuitState === 'open') {
       if (Date.now() >= h.circuitOpenedUntil) {
         // Transition to half-open
@@ -331,6 +470,17 @@ export class DynamicFallbackRouter {
   /** Report a successful request to a target */
   reportSuccess(targetId: string): void {
     const h = this.getOrCreateHealth(targetId);
+
+    // Native-first: Rust computes the pure transition (counters, recent-results
+    // window, half-open → closed); TS keeps the map + display timestamps.
+    const next = this.nativeCircuitOnSuccess(h);
+    if (next) {
+      applyNativeCircuitState(h, next);
+      h.lastSuccessAt = Date.now();
+      return;
+    }
+
+    // ---- JS fallback (original logic; addon absent or errored) ----
     h.totalSuccesses++;
     h.lastSuccessAt = Date.now();
     h.consecutiveFailures = 0;
@@ -351,6 +501,20 @@ export class DynamicFallbackRouter {
   /** Report a failed request to a target */
   reportFailure(targetId: string): void {
     const h = this.getOrCreateHealth(targetId);
+    const now = Date.now();
+
+    // Native-first: Rust computes the pure transition (counters, window,
+    // closed → open on threshold, half-open → reopen) plus whether the
+    // onCircuitOpen callback should fire. The callback itself stays in TS.
+    const transition = this.nativeCircuitOnFailure(h, now);
+    if (transition) {
+      applyNativeCircuitState(h, transition.state);
+      h.lastFailureAt = now;
+      if (transition.fired) this.onCircuitOpen?.(targetId);
+      return;
+    }
+
+    // ---- JS fallback (original logic; addon absent or errored) ----
     h.totalFailures++;
     h.consecutiveFailures++;
     h.lastFailureAt = Date.now();
@@ -431,6 +595,21 @@ export class DynamicFallbackRouter {
   }
 
   private isRetryableError(error: Error): boolean {
+    // Native-first: pure substring/keyword classification over the message.
+    const routing = getRoutingNative();
+    if (routing?.routingIsRetryableError) {
+      try {
+        const v = routing.routingIsRetryableError(
+          error.message,
+          JSON.stringify(this.retryConfig.retryableStatuses),
+        );
+        if (typeof v === 'boolean') return v;
+      } catch {
+        // native error → JS fallback
+      }
+    }
+
+    // ---- JS fallback (original logic) ----
     const msg = error.message.toLowerCase();
     for (const status of this.retryConfig.retryableStatuses) {
       if (msg.includes(String(status))) return true;
@@ -443,13 +622,34 @@ export class DynamicFallbackRouter {
   }
 
   private calculateBackoff(attempt: number): number {
-    const expDelay = this.retryConfig.baseDelayMs * Math.pow(2, attempt);
-    const capped = Math.min(expDelay, this.retryConfig.maxDelayMs);
+    // Native-first: Rust computes min(base * 2^attempt, max) — WITHOUT jitter.
+    const capped = this.computeBackoffCapped(attempt);
     if (this.retryConfig.jitter) {
-      // Full jitter: random between 0 and capped
+      // Full jitter: random between 0 and capped. Math.random is
+      // non-deterministic and stays in TS (Rust must remain parity-testable).
       return Math.floor(Math.random() * capped);
     }
     return capped;
+  }
+
+  private computeBackoffCapped(attempt: number): number {
+    const routing = getRoutingNative();
+    if (routing?.routingCalculateBackoff) {
+      try {
+        const v = routing.routingCalculateBackoff(
+          attempt,
+          this.retryConfig.baseDelayMs,
+          this.retryConfig.maxDelayMs,
+        );
+        if (typeof v === 'number' && Number.isFinite(v) && v >= 0) return v;
+      } catch {
+        // native error → JS fallback
+      }
+    }
+
+    // ---- JS fallback (original logic) ----
+    const expDelay = this.retryConfig.baseDelayMs * Math.pow(2, attempt);
+    return Math.min(expDelay, this.retryConfig.maxDelayMs);
   }
 
   // Private: dynamic chain reordering
@@ -467,20 +667,110 @@ export class DynamicFallbackRouter {
   private targetScore(target: FallbackTarget, _now: number): number {
     const h = this.health.get(target.id);
 
-    // If circuit is open, push to end
-    if (h && h.circuitState === 'open' && Date.now() < h.circuitOpenedUntil) {
-      return -1;
-    }
-
+    // If circuit is open, push to end. TS reads the health map directly (no
+    // state flip — matches the original non-mutating check) and passes the
+    // flag to Rust, which owns the scoring formula.
+    const circuitOpen = !!h && h.circuitState === 'open' && Date.now() < h.circuitOpenedUntil;
     const successRate = this.getSuccessRate(target.id);
     const weight = target.weight ?? 1;
 
-    // Composite: 70% success rate + 30% weight (normalized)
+    // Native-first: pure composite score (open ⇒ -1, else rate*0.7 + (weight/10)*0.3).
+    const routing = getRoutingNative();
+    if (routing?.routingTargetScore) {
+      try {
+        const v = routing.routingTargetScore(successRate, weight, circuitOpen);
+        if (typeof v === 'number' && Number.isFinite(v)) return v;
+      } catch {
+        // native error → JS fallback
+      }
+    }
+
+    if (circuitOpen) return -1;
+
+    // ---- JS fallback (original logic): 70% success rate + 30% weight (normalized) ----
     return successRate * 0.7 + (weight / 10) * 0.3;
   }
 
   // Helpers
   
+  /** CircuitBreakerConfig in the Rust snake_case wire shape. */
+  private nativeCircuitConfig(): NativeCircuitConfig {
+    return {
+      failure_threshold: this.cbConfig.failureThreshold,
+      open_duration_ms: this.cbConfig.openDurationMs,
+      half_open_probes: this.cbConfig.halfOpenProbes,
+      failure_rate_threshold: this.cbConfig.failureRateThreshold,
+      minimum_requests: this.cbConfig.minimumRequests,
+      success_window: this.successWindow,
+    };
+  }
+
+  /** Native routingCircuitOnSuccess; null when the addon is absent or the
+   * call fails / returns an unexpected shape (→ JS fallback). */
+  private nativeCircuitOnSuccess(h: TargetHealth): NativeCircuitState | null {
+    const routing = getRoutingNative();
+    if (!routing?.routingCircuitOnSuccess) return null;
+    try {
+      const raw = routing.routingCircuitOnSuccess(
+        JSON.stringify(toNativeCircuitState(h)),
+        JSON.stringify(this.nativeCircuitConfig()),
+      );
+      const parsed: unknown = JSON.parse(raw);
+      return isValidNativeCircuitState(parsed) ? parsed : null;
+    } catch {
+      return null;
+    }
+  }
+
+  /** Native routingCircuitOnFailure; null on absent addon / error / bad shape. */
+  private nativeCircuitOnFailure(h: TargetHealth, now: number): NativeFailureTransition | null {
+    const routing = getRoutingNative();
+    if (!routing?.routingCircuitOnFailure) return null;
+    try {
+      const raw = routing.routingCircuitOnFailure(
+        JSON.stringify(toNativeCircuitState(h)),
+        now,
+        JSON.stringify(this.nativeCircuitConfig()),
+      );
+      const parsed: unknown = JSON.parse(raw);
+      if (
+        typeof parsed === 'object' &&
+        parsed !== null &&
+        typeof (parsed as NativeFailureTransition).fired === 'boolean' &&
+        isValidNativeCircuitState((parsed as NativeFailureTransition).state)
+      ) {
+        return parsed as NativeFailureTransition;
+      }
+      return null;
+    } catch {
+      return null;
+    }
+  }
+
+  /** Native routingCheckCircuitOpen; null on absent addon / error / bad shape. */
+  private nativeCheckCircuitOpen(h: TargetHealth): NativeCircuitOpenCheck | null {
+    const routing = getRoutingNative();
+    if (!routing?.routingCheckCircuitOpen) return null;
+    try {
+      const raw = routing.routingCheckCircuitOpen(
+        JSON.stringify(toNativeCircuitState(h)),
+        Date.now(),
+      );
+      const parsed: unknown = JSON.parse(raw);
+      if (
+        typeof parsed === 'object' &&
+        parsed !== null &&
+        typeof (parsed as NativeCircuitOpenCheck).isOpen === 'boolean' &&
+        isValidNativeCircuitState((parsed as NativeCircuitOpenCheck).state)
+      ) {
+        return parsed as NativeCircuitOpenCheck;
+      }
+      return null;
+    } catch {
+      return null;
+    }
+  }
+
   private getOrCreateHealth(targetId: string): TargetHealth {
     let h = this.health.get(targetId);
     if (!h) {

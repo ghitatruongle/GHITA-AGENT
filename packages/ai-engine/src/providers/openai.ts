@@ -10,6 +10,7 @@ import type {
 import { BaseProvider } from './base.js';
 import { extractOpenAIToolCalls } from './openai-tool-calling.js';
 import { renderOpenAIChatRequest } from '../standard-request.js';
+import { readSseDataLines } from './sse-frames.js';
 
 const OPENAI_MODELS = [
   'gpt-4o',
@@ -49,7 +50,7 @@ export class OpenAIProvider extends BaseProvider {
         Authorization: `Bearer ${apiKey}`,
       },
       body: JSON.stringify(body),
-      signal: options?.signal,
+      signal: this.getFetchSignal(options),
     });
 
     if (!response.ok) {
@@ -103,7 +104,7 @@ export class OpenAIProvider extends BaseProvider {
         Authorization: `Bearer ${apiKey}`,
       },
       body: JSON.stringify(body),
-      signal: options?.signal,
+      signal: this.getFetchSignal(options),
     });
 
     if (!response.ok) {
@@ -122,8 +123,6 @@ export class OpenAIProvider extends BaseProvider {
     const reader = response.body?.getReader();
     if (!reader) throw new Error('No response body');
 
-    const decoder = new TextDecoder();
-    let buffer = '';
     const streamedCalls = new Map<number, { id?: string; name: string; argumentsText: string }>();
     const completedToolCalls = () =>
       [...streamedCalls.entries()]
@@ -146,9 +145,10 @@ export class OpenAIProvider extends BaseProvider {
         });
 
     try {
-      while (true) {
-        const { done, value } = await reader.read();
-        if (done) {
+      // Shared frame reader: the decode/buffer/split dance used to be
+      // copy-pasted in every adapter. Provider-specific parsing stays below.
+      for await (const data of readSseDataLines(reader)) {
+        if (data === '[DONE]') {
           const terminalCalls = completedToolCalls();
           yield {
             content: '',
@@ -161,75 +161,64 @@ export class OpenAIProvider extends BaseProvider {
           return;
         }
 
-        buffer += decoder.decode(value, { stream: true });
-        const lines = buffer.split('\n');
-        buffer = lines.pop() ?? '';
-
-        for (const line of lines) {
-          const trimmed = line.trim();
-          if (!trimmed || !trimmed.startsWith('data: ')) continue;
-          const data = trimmed.slice(6);
-          if (data === '[DONE]') {
-            const terminalCalls = completedToolCalls();
+        try {
+          const parsed = JSON.parse(data) as {
+            choices: Array<{
+              delta: {
+                content?: string;
+                /** Reasoning models (o-series, DeepSeek-style compat). */
+                reasoning_content?: string;
+                /** OpenRouter-style reasoning delta. */
+                reasoning?: string;
+                tool_calls?: Array<{
+                  index?: number;
+                  id?: string;
+                  function?: { name?: string; arguments?: string };
+                }>;
+              };
+            }>;
+          };
+          const delta = parsed.choices[0]?.delta;
+          const content = delta?.content;
+          if (content) {
+            yield { content, done: false, provider: 'openai', model, type: 'text-delta' };
+          }
+          // Track S3 P2: reasoning deltas become first-class StreamObjects.
+          const reasoningText = delta?.reasoning_content ?? delta?.reasoning;
+          if (reasoningText) {
             yield {
-              content: '',
-              done: true,
+              content: reasoningText,
+              done: false,
               provider: 'openai',
               model,
-              type: terminalCalls.length ? 'tool-call' : 'text-delta',
-              toolCalls: terminalCalls,
+              type: 'reasoning',
             };
-            return;
           }
-
-          try {
-            const parsed = JSON.parse(data) as {
-              choices: Array<{
-                delta: {
-                  content?: string;
-                  /** Reasoning models (o-series, DeepSeek-style compat). */
-                  reasoning_content?: string;
-                  /** OpenRouter-style reasoning delta. */
-                  reasoning?: string;
-                  tool_calls?: Array<{
-                    index?: number;
-                    id?: string;
-                    function?: { name?: string; arguments?: string };
-                  }>;
-                };
-              }>;
-            };
-            const delta = parsed.choices[0]?.delta;
-            const content = delta?.content;
-            if (content) {
-              yield { content, done: false, provider: 'openai', model, type: 'text-delta' };
+          for (const toolDelta of delta?.tool_calls ?? []) {
+            const index = toolDelta.index ?? 0;
+            const current = streamedCalls.get(index) ?? { name: '', argumentsText: '' };
+            if (toolDelta.id) current.id = toolDelta.id;
+            if (toolDelta.function?.name) current.name += toolDelta.function.name;
+            if (toolDelta.function?.arguments) {
+              current.argumentsText += toolDelta.function.arguments;
             }
-            // Track S3 P2: reasoning deltas become first-class StreamObjects.
-            const reasoningText = delta?.reasoning_content ?? delta?.reasoning;
-            if (reasoningText) {
-              yield {
-                content: reasoningText,
-                done: false,
-                provider: 'openai',
-                model,
-                type: 'reasoning',
-              };
-            }
-            for (const toolDelta of delta?.tool_calls ?? []) {
-              const index = toolDelta.index ?? 0;
-              const current = streamedCalls.get(index) ?? { name: '', argumentsText: '' };
-              if (toolDelta.id) current.id = toolDelta.id;
-              if (toolDelta.function?.name) current.name += toolDelta.function.name;
-              if (toolDelta.function?.arguments) {
-                current.argumentsText += toolDelta.function.arguments;
-              }
-              streamedCalls.set(index, current);
-            }
-          } catch {
-            // Expected: skip malformed JSON chunks in SSE stream
+            streamedCalls.set(index, current);
           }
+        } catch {
+          // Expected: skip malformed JSON chunks in SSE stream
         }
       }
+
+      // Stream ended without an explicit [DONE] sentinel.
+      const terminalCalls = completedToolCalls();
+      yield {
+        content: '',
+        done: true,
+        provider: 'openai',
+        model,
+        type: terminalCalls.length ? 'tool-call' : 'text-delta',
+        toolCalls: terminalCalls,
+      };
     } finally {
       // Cancel the HTTP body when the consumer breaks early — releaseLock()
       // alone leaves the upstream connection and stream open.
@@ -278,7 +267,7 @@ export class OpenAIProvider extends BaseProvider {
         model,
         input: text,
       }),
-      signal: options?.signal,
+      signal: this.getFetchSignal(options),
     });
 
     if (!response.ok) {
@@ -323,7 +312,7 @@ export class OpenAIProvider extends BaseProvider {
         model,
         input: texts,
       }),
-      signal: options?.signal,
+      signal: this.getFetchSignal(options),
     });
 
     if (!response.ok) {
@@ -374,7 +363,7 @@ export class OpenAIProvider extends BaseProvider {
         size: options?.size ?? '1024x1024',
         response_format: options?.responseFormat ?? 'url',
       }),
-      signal: options?.signal as AbortSignal | undefined,
+      signal: this.getFetchSignal(options as { signal?: AbortSignal } | undefined),
     });
 
     if (!response.ok) {
@@ -416,7 +405,7 @@ export class OpenAIProvider extends BaseProvider {
         response_format: options?.responseFormat ?? 'mp3',
         speed: options?.speed,
       }),
-      signal: options?.signal as AbortSignal | undefined,
+      signal: this.getFetchSignal(options as { signal?: AbortSignal } | undefined),
     });
 
     if (!response.ok) {
@@ -455,7 +444,7 @@ export class OpenAIProvider extends BaseProvider {
         Authorization: `Bearer ${apiKey}`,
       },
       body: formData,
-      signal: options?.signal as AbortSignal | undefined,
+      signal: this.getFetchSignal(options as { signal?: AbortSignal } | undefined),
     });
 
     if (!response.ok) {

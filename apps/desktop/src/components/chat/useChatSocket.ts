@@ -19,7 +19,7 @@ export interface ToolApprovalRequest {
   name: string;
   arguments: string;
   warningMessage?: string;
-  approvalKind?: 'tool' | 'command' | 'choose';
+  approvalKind?: 'tool' | 'command' | 'choose' | 'remote_input';
   /** Track S3 P3: present for `choose` — the options the user can pick from. */
   chooseOptions?: string[];
 }
@@ -409,6 +409,28 @@ export function useChatSocket({
           },
         );
 
+        // A paired phone asking to move the pointer / type / press a key must
+        // be confirmed here, on the desktop, for every action. Reuses the
+        // Approve/Reject card and the approve_command / reject_command
+        // vocabulary so the sidecar resolves the same pending approval id.
+        addTracked(
+          'require_remote_input_approval',
+          (data: { id: string; action: string; detail: string }) => {
+            if (!active) return;
+            setApprovalRequest({
+              toolCallId: data.id,
+              name: 'remote_input',
+              arguments: JSON.stringify(
+                { action: data.action, detail: data.detail },
+                null,
+                2,
+              ),
+              warningMessage: 'A paired device wants to control this computer.',
+              approvalKind: 'remote_input',
+            });
+          },
+        );
+
         addTracked(
           'require_file_approval',
           (data: { id: string; operation: string; filePath: string }) => {
@@ -596,7 +618,10 @@ export function useChatSocket({
 
   const handleApproveTool = () => {
     if (!approvalRequest || !socketRef.current) return;
-    if (approvalRequest.approvalKind === 'command') {
+    if (
+      approvalRequest.approvalKind === 'command' ||
+      approvalRequest.approvalKind === 'remote_input'
+    ) {
       socketRef.current.emit('approve_command', { id: approvalRequest.toolCallId });
     } else {
       socketRef.current.emit('approve', { toolCallId: approvalRequest.toolCallId });
@@ -630,7 +655,11 @@ export function useChatSocket({
     // reject_command vocabulary — a bare `reject` event would land in the
     // sidecar's device-pairing handler and the pending question would only
     // die at its 60s timeout.
-    if (approvalRequest.approvalKind === 'command' || approvalRequest.approvalKind === 'choose') {
+    if (
+      approvalRequest.approvalKind === 'command' ||
+      approvalRequest.approvalKind === 'choose' ||
+      approvalRequest.approvalKind === 'remote_input'
+    ) {
       socketRef.current.emit('reject_command', { id: approvalRequest.toolCallId });
     } else {
       socketRef.current.emit('reject', { toolCallId: approvalRequest.toolCallId, reason });

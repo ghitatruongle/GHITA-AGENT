@@ -34,7 +34,7 @@ On first launch you will see a splash screen while the sidecar Node.js server st
 
 ## Configuring AI Providers
 
-GHITA supports 10+ LLM providers out of the box. To get started:
+GHITA supports 15+ LLM providers out of the box. To get started:
 
 1. Navigate to **Settings → API Keys** (or click the **API** tab in the sidebar).
 2. Select your preferred provider (e.g., OpenAI, Anthropic, Google, Ollama).
@@ -61,9 +61,7 @@ Type `/` in the chat input to see available slash commands:
 
 | Command    | Description                                |
 | ---------- | ------------------------------------------ |
-| `/review`  | Run a code review on the active workspace  |
-| `/feature` | Start developing a new feature             |
-| `/deploy`  | Pre-deployment checks                      |
+| `/help`    | Show available commands                    |
 | `/compact` | Summarize and compact conversation context |
 | `/clear`   | Clear conversation history                 |
 

@@ -23,6 +23,12 @@ export interface SandboxServiceConfig {
     intervalMs?: number;
     retries?: number;
   };
+  /**
+   * Mount the container root filesystem read-only. Defaults to true; set false
+   * only for a service that must write to its image layer, and pair it with an
+   * explicit writable volume for the directory it writes.
+   */
+  readOnlyRootfs?: boolean;
 }
 
 /**

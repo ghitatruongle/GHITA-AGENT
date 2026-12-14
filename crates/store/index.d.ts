@@ -9,8 +9,7 @@ export interface VecHit {
 }
 
 export declare class GhitaStore {
-  constructor();
-  static new(path: string): GhitaStore;
+  constructor(path: string);
   get(key: string): string | null;
   set(key: string, value: string): void;
   setMany(keys: Array<string>, values: Array<string>): void;

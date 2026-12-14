@@ -1,6 +1,6 @@
 {
   "name": "@ghita/native-bridge",
-  "version": "0.0.2-alpha",
+  "version": "0.0.2-beta",
   "private": true,
   "sideEffects": false,
   "type": "module",

@@ -1,5 +1,6 @@
 // In-memory graph structure with adjacency lists, traversal, and cycle detection.
 
+import { loadNative } from '@ghita/native-bridge';
 import type {
   CodeNode,
   CodeEdge,
@@ -9,6 +10,28 @@ import type {
   ExploreResult,
   GraphStatus,
 } from './types.js';
+
+/** Native addon surface (crates/codegraph/src/napi.rs) — traversal only. */
+interface CodegraphNative {
+  callers(target: number, from: Uint32Array, to: Uint32Array, maxDepth?: number): Uint32Array;
+  callees(source: number, from: Uint32Array, to: Uint32Array, maxDepth?: number): Uint32Array;
+  blastRadius(
+    modified: number[],
+    from: Uint32Array,
+    to: Uint32Array,
+    totalNodes: number,
+    maxDepth?: number,
+  ): {
+    directDependents: number[];
+    transitiveDependents: number[];
+    totalImpactedCount: number;
+    impactScore: number;
+  };
+  findCycles(n: number, from: Uint32Array, to: Uint32Array): number[][];
+}
+
+const codegraphBridge = () =>
+  loadNative<CodegraphNative>('codegraph', undefined as unknown as CodegraphNative);
 
 /**
  * In-memory knowledge graph for code entities.
@@ -206,12 +229,55 @@ export class KnowledgeGraph {
   }
 
   /**
+   * CSR edge arrays over nodes present in the graph (index-aligned).
+   * Edges to unknown node ids are dropped — same contract as repo-map.ts.
+   */
+  private toCsrArrays(edgeKinds?: Set<CodeEdge['kind']>): {
+    ids: string[];
+    from: Uint32Array;
+    to: Uint32Array;
+    indexById: Map<string, number>;
+  } {
+    const ids = [...this.graph.nodes.keys()];
+    const indexById = new Map(ids.map((id, i) => [id, i]));
+    const from: number[] = [];
+    const to: number[] = [];
+    for (const edge of this.graph.edges) {
+      if (edgeKinds && !edgeKinds.has(edge.kind)) continue;
+      const fromIdx = indexById.get(edge.from);
+      const toIdx = indexById.get(edge.to);
+      if (fromIdx === undefined || toIdx === undefined) continue;
+      from.push(fromIdx);
+      to.push(toIdx);
+    }
+    return { ids, from: new Uint32Array(from), to: new Uint32Array(to), indexById };
+  }
 
+  /**
    * Traverses incoming edges with kind 'call' or 'references'.
+   * Native-first (depth 1 — preserves the direct-callers contract); the JS
+   * adjacency walk below stays as the fallback when the addon is unavailable.
    */
   getCallers(symbolIdOrName: string): CodeNode[] {
     const target = this.findNode(symbolIdOrName);
     if (!target) return [];
+
+    try {
+      const bridge = codegraphBridge();
+      if (bridge.native && typeof bridge.impl.callers === 'function') {
+        const { ids, from, to, indexById } = this.toCsrArrays(
+          new Set<CodeEdge['kind']>(['call', 'references']),
+        );
+        const targetIdx = indexById.get(target.id);
+        if (targetIdx !== undefined) {
+          return Array.from(bridge.impl.callers(targetIdx, from, to, 1))
+            .map((i) => this.graph.nodes.get(ids[i] ?? ''))
+            .filter((n): n is CodeNode => n !== undefined);
+        }
+      }
+    } catch {
+      // fall through to the JS walk
+    }
 
     const incoming = this.getEdgesTo(target.id).filter(
       (e) => e.kind === 'call' || e.kind === 'references',
@@ -230,12 +296,29 @@ export class KnowledgeGraph {
   }
 
   /**
-
    * Traverses outgoing edges with kind 'call' or 'references'.
+   * Native-first (depth 1 — preserves the direct-callees contract); JS fallback.
    */
   getCallees(symbolIdOrName: string): CodeNode[] {
     const target = this.findNode(symbolIdOrName);
     if (!target) return [];
+
+    try {
+      const bridge = codegraphBridge();
+      if (bridge.native && typeof bridge.impl.callees === 'function') {
+        const { ids, from, to, indexById } = this.toCsrArrays(
+          new Set<CodeEdge['kind']>(['call', 'references']),
+        );
+        const targetIdx = indexById.get(target.id);
+        if (targetIdx !== undefined) {
+          return Array.from(bridge.impl.callees(targetIdx, from, to, 1))
+            .map((i) => this.graph.nodes.get(ids[i] ?? ''))
+            .filter((n): n is CodeNode => n !== undefined);
+        }
+      }
+    } catch {
+      // fall through to the JS walk
+    }
 
     const outgoing = this.getEdgesFrom(target.id).filter(
       (e) => e.kind === 'call' || e.kind === 'references',
@@ -273,43 +356,85 @@ export class KnowledgeGraph {
     }
 
     const visited = new Set<string>([target.id]);
-    const impactedNodes: CodeNode[] = [];
+    let impactedNodes: CodeNode[] = [];
     const impactedFilesSet = new Set<string>();
-    const queue: Array<{ id: string; depth: number; path: string[] }> = [
-      { id: target.id, depth: 0, path: [target.name || target.id] },
-    ];
-    const samplePaths: string[][] = [];
+    let samplePaths: string[][] = [];
+    let riskOverride: number | undefined;
 
-    while (queue.length > 0) {
-      const current = queue.shift();
-      if (!current) break;
-
-      if (current.depth >= maxDepth) continue;
-
-      // Follow incoming edges (who depends on / calls current)
-      const incomingEdges = this.getEdgesTo(current.id);
-      for (const edge of incomingEdges) {
-        if (edge.kind === 'contains') continue; // Skip parent-contains edges for reverse callers
-
-        const callerNode = this.graph.nodes.get(edge.from);
-        if (!callerNode) continue;
-
-        const nextPath = [callerNode.name || callerNode.id, ...current.path];
-
-        if (!visited.has(callerNode.id)) {
-          visited.add(callerNode.id);
-          impactedNodes.push(callerNode);
-          if (callerNode.filePath && callerNode.filePath !== target.filePath) {
-            impactedFilesSet.add(callerNode.filePath);
+    try {
+      const bridge = codegraphBridge();
+      if (bridge.native && typeof bridge.impl.blastRadius === 'function') {
+        const { ids, from, to, indexById } = this.toCsrArrays();
+        const targetIdx = indexById.get(target.id);
+        if (targetIdx !== undefined) {
+          const res = bridge.impl.blastRadius([targetIdx], from, to, ids.length, maxDepth);
+          // blastRadius includes every incoming kind except the modified
+          // node itself; the JS walk skips `contains` edges — drop the
+          // parent→child contains-only neighbours to keep parity.
+          const containsOnly = new Set<string>();
+          const nonContainsFrom = new Set<string>();
+          for (const edge of this.graph.edges) {
+            if (edge.to !== target.id) continue;
+            if (edge.kind === 'contains') containsOnly.add(edge.from);
+            else nonContainsFrom.add(edge.from);
           }
-          if (samplePaths.length < 10) {
-            samplePaths.push(nextPath);
+          impactedNodes = [...res.directDependents, ...res.transitiveDependents]
+            .map((i) => this.graph.nodes.get(ids[i] ?? ''))
+            .filter(
+              (n): n is CodeNode =>
+                n !== undefined && !(containsOnly.has(n.id) && !nonContainsFrom.has(n.id)),
+            );
+          for (const n of impactedNodes) {
+            if (n.filePath && n.filePath !== target.filePath) impactedFilesSet.add(n.filePath);
           }
-          queue.push({
-            id: callerNode.id,
-            depth: current.depth + 1,
-            path: nextPath,
-          });
+          visited.clear();
+          visited.add(target.id);
+          for (const n of impactedNodes) visited.add(n.id);
+          // paths are not part of the native result — keep the empty list
+          // rather than fabricating samplePaths here.
+          riskOverride = res.impactScore;
+        }
+      }
+    } catch {
+      // fall through to the JS walk
+    }
+
+    if (riskOverride === undefined) {
+      const queue: Array<{ id: string; depth: number; path: string[] }> = [
+        { id: target.id, depth: 0, path: [target.name || target.id] },
+      ];
+
+      while (queue.length > 0) {
+        const current = queue.shift();
+        if (!current) break;
+
+        if (current.depth >= maxDepth) continue;
+
+        // Follow incoming edges (who depends on / calls current)
+        const incomingEdges = this.getEdgesTo(current.id);
+        for (const edge of incomingEdges) {
+          if (edge.kind === 'contains') continue; // Skip parent-contains edges for reverse callers
+
+          const callerNode = this.graph.nodes.get(edge.from);
+          if (!callerNode) continue;
+
+          const nextPath = [callerNode.name || callerNode.id, ...current.path];
+
+          if (!visited.has(callerNode.id)) {
+            visited.add(callerNode.id);
+            impactedNodes.push(callerNode);
+            if (callerNode.filePath && callerNode.filePath !== target.filePath) {
+              impactedFilesSet.add(callerNode.filePath);
+            }
+            if (samplePaths.length < 10) {
+              samplePaths.push(nextPath);
+            }
+            queue.push({
+              id: callerNode.id,
+              depth: current.depth + 1,
+              path: nextPath,
+            });
+          }
         }
       }
     }
@@ -323,7 +448,12 @@ export class KnowledgeGraph {
       1.0,
       nodeRatio * 0.4 + fileRatio * 0.6 + (impactedNodes.length > 0 ? 0.1 : 0),
     );
-    const riskScore = Math.round(rawScore * 100) / 100;
+    // Native blastRadius reports pure node fraction (impacted/total); when
+    // the native path answered, surface it clamped to the same 0..1 range.
+    const riskScore =
+      riskOverride !== undefined
+        ? Math.round(Math.min(1.0, Math.max(0, riskOverride)) * 100) / 100
+        : Math.round(rawScore * 100) / 100;
 
     return {
       target,
@@ -580,6 +710,19 @@ export class KnowledgeGraph {
    * Returns arrays of node ids forming cycles.
    */
   detectCycles(): string[][] {
+    // Native-first: findCycles over CSR arrays; JS DFS stays as fallback.
+    try {
+      const bridge = codegraphBridge();
+      if (bridge.native && typeof bridge.impl.findCycles === 'function') {
+        const { ids, from, to } = this.toCsrArrays();
+        return bridge.impl
+          .findCycles(ids.length, from, to)
+          .map((cycle) => cycle.map((i) => ids[i] ?? '').filter((id) => id.length > 0));
+      }
+    } catch {
+      // fall through to the JS walk
+    }
+
     const cycles: string[][] = [];
     const visited = new Set<string>();
     const inStack = new Set<string>();

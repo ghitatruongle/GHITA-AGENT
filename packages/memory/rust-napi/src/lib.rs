@@ -16,3 +16,4 @@ extern crate napi_derive;
 pub mod cosine;
 pub mod hnsw;
 pub mod decay;
+pub mod batch_argmax;

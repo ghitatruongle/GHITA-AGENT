@@ -25,13 +25,6 @@ export class SSEEncoder {
     return `event: ${event.type}\ndata: ${JSON.stringify(event.data)}\n\n`;
   }
 
-  /**
-   * Encode a batch of events (useful for buffered flushes).
-   */
-  static encodeBatch(events: SSEStreamEvent[]): string {
-    return events.map((e) => SSEEncoder.encode(e)).join('');
-  }
-
   // --- Convenience factory methods ---
 
   static messageStart(provider: string, model: string): SSEStreamEvent {

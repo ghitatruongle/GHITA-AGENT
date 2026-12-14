@@ -2,33 +2,21 @@
 // and multi-signal weighted retrieval logic.
 
 import type { MemoryEntry, MemorySearchResult } from '@ghita/shared';
-import { cosineSimilarityJS } from './semantic/rustAddon.js';
+import {
+  batchCosineScores,
+  batchDecayScores,
+  cosineSimilarityJS,
+  type BatchCosineFn,
+  type BatchDecayFn,
+} from './semantic/rustAddon.js';
 
-// Optional Rust NAPI bindings (lazy-loaded once)
-
-type RustBatchDecay = (timestamps: number[], halfLifeMs: number, now: number) => number[];
-type RustBatchCosine = (query: number[], candidates: number[][]) => number[];
-
-interface FreshnessRustBindings {
-  batchDecayScore?: RustBatchDecay;
-  batchCosineSimilarity?: RustBatchCosine;
-}
-
-let _cachedRustBindings: FreshnessRustBindings | null | undefined;
-
-declare const require: ((id: string) => unknown) | undefined;
-
-function getRustBindings(): FreshnessRustBindings | null {
-  if (_cachedRustBindings !== undefined) return _cachedRustBindings;
-  try {
-    const r = typeof require !== 'undefined' ? require : null;
-    if (!r) throw new Error('require unavailable');
-    _cachedRustBindings = r('./rust/index.node') as FreshnessRustBindings;
-  } catch {
-    _cachedRustBindings = null;
-  }
-  return _cachedRustBindings;
-}
+// Optional Rust NAPI bindings: probed + validated inside rustAddon.ts
+// (batchCosineScores / batchDecayScores keep the exact JS loops below as
+// fallback). The previous local probe required './rust/index.node' with a
+// bare CJS `require`, which never resolves in this ESM package nor matches
+// the addon location (rust-napi/index.node), so the native batch path in
+// retrieveEnhanced was dead code. An injectable impl pair exists for
+// equivalence tests; production callers pass nothing.
 
 // Types
 
@@ -212,6 +200,8 @@ export function getTimeline(entries: MemoryEntry[], options?: TimelineOptions): 
 export function retrieveEnhanced(
   entries: MemoryEntry[],
   options: MultiSignalRetrievalOptions,
+  // Test seam only (see batchCosineScores); production callers omit it.
+  nativeImpl?: { batchCosine?: BatchCosineFn | null; batchDecay?: BatchDecayFn | null },
 ): MemorySearchResult[] {
   const now = options.now ?? Date.now();
   const query = options.query ?? '';
@@ -233,45 +223,58 @@ export function retrieveEnhanced(
   };
   const queryTokens = tokenize(query);
 
-  // --- Rust fast-path: batch decay + batch cosine in one pass ---
-  const rust = getRustBindings();
+  // --- Batch precompute: decay + cosine (native rayon when probed
+  // available, exact JS formulas otherwise — see rustAddon.ts) ---
 
-  // Precompute all decay scores in batch via Rust (or JS fallback)
+  // Decay: group entry positions by their (possibly overridden) half-life
+  // and run one batch per group. Previously only the single-namespace case
+  // used the batch and multi-namespace inputs fell back per entry.
   let decayScores: number[] | null = null;
-  if (rust?.batchDecayScore && entries.length > 0) {
-    // Compute per-entry half-life respecting namespace overrides
-    const timestamps: number[] = [];
-    const halfLives: number[] = [];
-    for (const entry of entries) {
+  if (entries.length > 0) {
+    const groups = new Map<number, { positions: number[]; timestamps: number[] }>();
+    for (let ei = 0; ei < entries.length; ei++) {
+      const entry = entries[ei]!;
       const ns = (entry.metadata?.namespace as string) || entry.type || 'default';
-      timestamps.push(entry.timestamp);
-      halfLives.push(namespaceHalfLifes[ns] ?? defaultHalfLife);
+      const halfLife = namespaceHalfLifes[ns] ?? defaultHalfLife;
+      let g = groups.get(halfLife);
+      if (!g) {
+        g = { positions: [], timestamps: [] };
+        groups.set(halfLife, g);
+      }
+      g.positions.push(ei);
+      g.timestamps.push(entry.timestamp);
     }
-    // Rust batch_decay_score uses a single halfLife; we group by unique halfLife
-    // For the common case (all same namespace), one call suffices
-    const uniqueHalfLives = new Set(halfLives);
-    if (uniqueHalfLives.size === 1) {
-      decayScores = rust.batchDecayScore(timestamps, halfLives[0] ?? defaultHalfLife, now);
-    }
-    // If multiple namespaces, fall through to per-entry JS computation
-  }
-
-  // Precompute all cosine similarities in batch via Rust
-  let cosineScores: number[] | null = null;
-  if (rust?.batchCosineSimilarity && queryVector && entries.length > 0) {
-    const vectors: number[][] = [];
-    let allHaveVectors = true;
-    for (const entry of entries) {
-      const vec = (entry as unknown as { vector?: number[] }).vector || entry.metadata?.vector;
-      if (Array.isArray(vec)) {
-        vectors.push(vec as number[]);
-      } else {
-        allHaveVectors = false;
-        vectors.push([]); // placeholder
+    decayScores = new Array<number>(entries.length).fill(0);
+    for (const [halfLife, g] of groups) {
+      const scores = batchDecayScores(g.timestamps, halfLife, now, nativeImpl?.batchDecay);
+      for (let k = 0; k < g.positions.length; k++) {
+        decayScores[g.positions[k]!] = scores[k] ?? 0;
       }
     }
-    if (allHaveVectors && vectors.length > 0) {
-      cosineScores = rust.batchCosineSimilarity(queryVector, vectors);
+  }
+
+  // Cosine: one batch over the entries that carry a vector; entries
+  // without one keep semanticScore 0 exactly as the old per-entry path.
+  // (Previously a single vector-less entry disabled the whole batch.)
+  let cosineScores: number[] | null = null;
+  if (queryVector && entries.length > 0) {
+    const positions: number[] = [];
+    const vectors: number[][] = [];
+    for (let ei = 0; ei < entries.length; ei++) {
+      const vec =
+        (entries[ei] as unknown as { vector?: number[] }).vector ||
+        entries[ei]!.metadata?.vector;
+      if (Array.isArray(vec)) {
+        positions.push(ei);
+        vectors.push(vec as number[]);
+      }
+    }
+    if (vectors.length > 0) {
+      const scores = batchCosineScores(queryVector, vectors, nativeImpl?.batchCosine);
+      cosineScores = new Array<number>(entries.length).fill(0);
+      for (let k = 0; k < positions.length; k++) {
+        cosineScores[positions[k]!] = scores[k] ?? 0;
+      }
     }
   }
 

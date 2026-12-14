@@ -1,6 +1,6 @@
 {
   "name": "@ghita/memory",
-  "version": "0.0.2-alpha",
+  "version": "0.0.2-beta",
   "private": true,
   "sideEffects": false,
   "description": "Agent memory system cho Ghita Agent",

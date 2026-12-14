@@ -1,6 +1,6 @@
 {
   "name": "@ghita/code-graph",
-  "version": "0.0.2-alpha",
+  "version": "0.0.2-beta",
   "private": true,
   "sideEffects": false,
   "description": "Code Knowledge Graph — AST parsing, dependency graph, symbol search",

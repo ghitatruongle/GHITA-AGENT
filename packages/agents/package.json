@@ -1,6 +1,6 @@
 {
   "name": "@ghita/agents",
-  "version": "0.0.2-alpha",
+  "version": "0.0.2-beta",
   "private": true,
   "sideEffects": false,
   "description": "Agent manager & groups cho Ghita Agent",
@@ -30,7 +30,8 @@
     "@ghita/memory": "workspace:*",
     "@ghita/shared": "workspace:*",
     "@ghita/security": "workspace:*",
-    "better-sqlite3": "^12.10.0"
+    "better-sqlite3": "^12.10.0",
+    "@ghita/native-bridge": "workspace:*"
   },
   "devDependencies": {
     "@types/better-sqlite3": "^7.6.12",

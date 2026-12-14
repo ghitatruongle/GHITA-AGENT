@@ -42,5 +42,5 @@ Xem [Getting Started](./getting-started) để bắt đầu hoặc
 
 ## Phiên bản hiện tại
 
-**0.3.6-dev** — production hardening. Bản phát hành chỉ được gắn tag sau khi
-toàn bộ cổng kiểm định trong `docs/release-plan-v0.3.6.md` vượt qua.
+**0.0.2-beta** — phiên bản hiện tại của toàn bộ monorepo (xem `package.json` gốc).
+Các cổng kiểm định release chạy trong CI (`.github/workflows/`).

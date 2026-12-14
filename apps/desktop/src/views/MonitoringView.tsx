@@ -1,14 +1,34 @@
 // Monitoring Dashboard — uses browser-safe monitoring primitives only
 // (ErrorMonitor is a Tauri-Rust concern; we use UsageTelemetry + AlertEngine here.)
 
-import { useState, useCallback } from 'react';
-import { UsageTelemetry, AlertEngine } from '../../../../packages/monitoring/src/index.js';
-import type { TelemetryEvent, Severity } from '../../../../packages/monitoring/src/index.js';
+import { useState, useCallback, useEffect } from 'react';
+import {
+  UsageTelemetry,
+  AlertEngine,
+  CostSurface,
+  registerCostSurface,
+} from '../../../../packages/monitoring/src/index.js';
+import type {
+  TelemetryEvent,
+  Severity,
+  CostTurnReport,
+} from '../../../../packages/monitoring/src/index.js';
 import { useTranslation } from '../i18n';
 import { useActivePolling } from '../hooks/useActivePolling';
+import { getSharedSocket } from '../utils/sharedSocket';
 
+// B1: ONE shared instance for the whole renderer. The previous module-local
+// instance was private to this view and nothing ever recorded into it, so the
+// dashboard was permanently empty. `getTelemetry()` is the monitoring
+// package's singleton — initialising it here (enabled, local-only) makes this
+// the single producer/consumer instance: CostSurface forwards `chat.cost`
+// into it, and the socket feed below records real sidecar lifecycle + token
+// usage into the same instance.
 let _usage: UsageTelemetry | null = null;
 let _alerts: AlertEngine | null = null;
+let _costSurface: CostSurface | null = null;
+let _trackedHandlers: Array<[string, (...args: never[]) => void]> = [];
+let _socketWired = false;
 
 function getUsage(): UsageTelemetry {
   if (!_usage) _usage = new UsageTelemetry({ enabled: true });
@@ -18,6 +38,105 @@ function getUsage(): UsageTelemetry {
 function getAlerts(): AlertEngine {
   if (!_alerts) _alerts = new AlertEngine();
   return _alerts;
+}
+
+function getCostSurface(): CostSurface {
+  if (!_costSurface) {
+    _costSurface = new CostSurface({ telemetry: getUsage() });
+    // ai-engine TokenUsageTracker emits RunCostReport through this global at
+    // the end of every run scope (token-tracker.ts). Registering once here
+    // wires that producer to the shared instance without any ai-engine change.
+    registerCostSurface(_costSurface);
+  }
+  return _costSurface;
+}
+
+/** Lazily wire real producer events onto the shared socket (idempotent). */
+function ensureSocketFeed(): void {
+  if (_socketWired) return;
+  _socketWired = true;
+  const usage = getUsage();
+  const surface = getCostSurface();
+  void (async () => {
+    try {
+      const socket = await getSharedSocket();
+      if (!socket) return;
+      const on = (ev: string, handler: (...args: never[]) => void) => {
+        socket.on(ev, handler as never);
+        _trackedHandlers.push([ev, handler]);
+      };
+      // Existing wire events only (names/payloads unchanged). `system` +
+      // `error` naming feeds MonitoringView's error-group filter
+      // (`category==='system' && /error|fail/i.test(name)`).
+      on('chat_error', ((data: { message?: string; runId?: string }) => {
+        usage.track({
+          name: 'system.error',
+          category: 'system',
+          success: false,
+          meta: {
+            ...(data?.runId ? { runId: data.runId } : {}),
+            error: typeof data?.message === 'string' ? data.message.slice(0, 200) : 'chat_error',
+          },
+        });
+      }) as never);
+      on('agent_run_done', ((data: { runId?: string; iterations?: number }) => {
+        usage.track({
+          name: 'agent.run',
+          category: 'agent',
+          success: true,
+          meta: {
+            ...(data?.runId ? { runId: data.runId } : {}),
+            ...(typeof data?.iterations === 'number' ? { iterations: data.iterations } : {}),
+          },
+        });
+      }) as never);
+      on(
+        'chat_done',
+        ((data: {
+          runId?: string;
+          usage?: {
+            promptTokens?: number;
+            completionTokens?: number;
+            totalTokens?: number;
+            costUsd?: number;
+          };
+        }) => {
+          const u = data?.usage;
+          if (!u || typeof u.totalTokens !== 'number') return;
+          const prompt = Number(u.promptTokens ?? 0);
+          const completion = Number(u.completionTokens ?? 0);
+          surface.recordTurn({
+            runId: data?.runId ?? 'chat',
+            promptTokens: prompt,
+            completionTokens: completion,
+            totalTokens: Number(u.totalTokens),
+            costUsd: Number(u.costUsd ?? 0),
+            llmCalls: 1,
+          } satisfies CostTurnReport);
+        }) as never,
+      );
+      on(
+        'cost_telemetry',
+        ((data: { costUsd?: number; limitUsd?: number }) => {
+          if (typeof data?.costUsd !== 'number') return;
+          usage.track({
+            name: 'chat.cost_telemetry',
+            category: 'chat',
+            success: true,
+            meta: {
+              costUsd: Number(data.costUsd.toFixed(6)),
+              ...(typeof data?.limitUsd === 'number'
+                ? { limitUsd: Number(data.limitUsd) }
+                : {}),
+            },
+          });
+        }) as never,
+      );
+    } catch {
+      // Socket unavailable (e.g. view-render smoke test without sidecar):
+      // dashboard stays empty exactly as before — no fabricated data.
+    }
+  })();
 }
 
 interface Snapshot {
@@ -36,6 +155,12 @@ interface Snapshot {
 }
 
 export function MonitoringView() {
+  // B1 producer wiring: ensure the shared CostSurface + socket feed exist
+  // before first refresh reads events (idempotent, module-singleton).
+  useEffect(() => {
+    ensureSocketFeed();
+  }, []);
+
   const { t } = useTranslation();
   const [snap, setSnap] = useState<Snapshot>({
     errorGroups: [],

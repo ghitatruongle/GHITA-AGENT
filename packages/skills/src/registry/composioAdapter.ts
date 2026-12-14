@@ -25,6 +25,11 @@ export type {
   WebhookHandler,
 } from './saas-apps-registry.js';
 
+// O(1) exact-id lookup over the static SAAS_APPS table (no duplicate ids —
+// verified when this index was introduced). The fallback fuzzy scan in
+// oauth-handoff's discoverToolkitSlug stays linear by necessity.
+const SAAS_APP_BY_ID = new Map(SAAS_APPS.map((app) => [app.id, app]));
+
 export class ComposioSkillAdapter {
   private sdk: unknown = null;
   private readonly credentials = new Map<string, SaaSConnection[]>();
@@ -137,7 +142,7 @@ export class ComposioSkillAdapter {
   // --- Rate Limiting ---
 
   private checkRateLimit(appId: string): { allowed: boolean; retryAfterMs?: number } {
-    const appDef = SAAS_APPS.find((a) => a.id === appId);
+    const appDef = SAAS_APP_BY_ID.get(appId);
     if (!appDef) return { allowed: true };
 
     const bucket = this.rateLimitBuckets.get(appId);
@@ -334,7 +339,7 @@ export class ComposioSkillAdapter {
   }
 
   public getAppDefinition(appId: string): SaaSAppDefinition | undefined {
-    return SAAS_APPS.find((a) => a.id === appId);
+    return SAAS_APP_BY_ID.get(appId);
   }
 
   // --- Logs ---

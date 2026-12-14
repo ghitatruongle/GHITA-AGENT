@@ -80,7 +80,7 @@ See the [Troubleshooting Guide](./troubleshooting.md) for detailed solutions.
 
 ### What's the tech stack?
 
-Desktop: Tauri 2.x + React (TypeScript). Mobile: React Native (Android). AI: Vercel AI SDK. Build: Turborepo + pnpm.
+Desktop: Tauri 2.x + React (TypeScript). Mobile: React Native (Android). AI: multi-provider engine tự phát triển (`@ghita/ai-engine`). Build: Turborepo + pnpm.
 
 ### What Android version is required?
 

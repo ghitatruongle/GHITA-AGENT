@@ -19,8 +19,14 @@ function makeFixture(overrides: Record<string, string> = {}): string {
     'apps/desktop/public/splash.html': '<div class="version">v0.0.1-beta</div>',
   };
   for (const loc of ['en', 'vi', 'zh', 'ja', 'ko', 'ru']) {
-    defaults[`apps/desktop/src/i18n/${loc}.ts`] = "version: APP_VERSION_LABEL,";
+    // Desktop dictionaries are JSON since v0.0.2-alpha: app.version must carry
+    // the placeholder, which context.tsx swaps for APP_VERSION_LABEL.
+    defaults[`packages/i18n/src/locales/${loc}.json`] = JSON.stringify({
+      app: { version: '{{APP_VERSION}}' },
+    });
   }
+  defaults['apps/desktop/src/i18n/context.tsx'] =
+    "import { APP_VERSION_LABEL } from '../constants/version';\nconst D = loadDictionaries(APP_VERSION_LABEL);";
   defaults['apps/desktop/src/components/chat/ChatMessages.tsx'] =
     "import { APP_VERSION_LABEL } from '../constants/version';";
   const files = { ...defaults, ...overrides };
@@ -77,14 +83,27 @@ describe('check-version-sync (H1.2)', () => {
     }
   });
 
-  it('i18n thiếu APP_VERSION_LABEL -> exit 1', () => {
+  it('i18n version cứng (không phải placeholder) -> exit 1', () => {
     const dir = makeFixture({
-      'apps/desktop/src/i18n/vi.ts': "    version: 'v0.0.0',",
+      'packages/i18n/src/locales/vi.json': JSON.stringify({ app: { version: 'v0.0.0' } }),
     });
     try {
       const r = runSync(dir);
       expect(r.status).toBe(1);
-      expect(r.output).toContain('i18n/vi.ts');
+      expect(r.output).toContain('i18n/vi.json');
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('context.tsx không tiêm APP_VERSION_LABEL -> exit 1', () => {
+    const dir = makeFixture({
+      'apps/desktop/src/i18n/context.tsx': 'const D = loadDictionaries();',
+    });
+    try {
+      const r = runSync(dir);
+      expect(r.status).toBe(1);
+      expect(r.output).toContain('context.tsx');
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

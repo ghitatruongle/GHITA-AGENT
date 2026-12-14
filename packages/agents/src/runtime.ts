@@ -1,5 +1,10 @@
 import type { Agent, AgentGroup, AgentRole, AgentTask, MemoryEntry } from '@ghita/shared';
 
+// Canonical AgentManager/AgentGroupManager implementation (GĐ3-B gom trùng lặp:
+// trước đây bản sao tương tự nằm trong index.ts). File này là entry
+// '@ghita/agents/runtime' dùng bởi desktop (AgentGroups.tsx); index.ts
+// re-export các symbol này để giữ nguyên public API.
+
 export interface SkillRegistry {
   [key: string]: unknown;
 }
@@ -27,6 +32,8 @@ export interface AgentRuntimeContext {
   task: AgentTask;
   skills?: SkillRegistry;
   memory?: AgentMemoryLike;
+  /** Aborted when the caller cancels/timeout — runtimes should observe it and stop early. */
+  signal?: AbortSignal;
 }
 
 export type AgentRuntime = (context: AgentRuntimeContext) => Promise<string>;
@@ -90,7 +97,7 @@ const DEFAULT_RUNTIME: AgentRuntime = async ({ agent, task, skills, memory }) =>
   }
 
   const skillOutput = results.length ? `\n\nSkill Results:\n${results.join('\n')}` : '';
-  return `${agent.name} (${agent.role}) completed task "${task.description}".${contextLine}${skillOutput}`;
+  return `${agent.name} (${agent.role}) accepted task "${task.description}".${contextLine}${skillOutput}`;
 };
 
 export class AgentManager {
@@ -164,9 +171,17 @@ export class AgentManager {
     return filtered.sort((a, b) => (b.startTime ?? 0) - (a.startTime ?? 0));
   }
 
-  async assignTask(agentId: string, description: string, groupId?: string): Promise<AgentTask> {
+  async assignTask(
+    agentId: string,
+    description: string,
+    groupId?: string,
+    options?: { signal?: AbortSignal },
+  ): Promise<AgentTask> {
     const agent = this.agents.get(agentId);
     if (!agent) throw new Error(`Agent not found: ${agentId}`);
+    if (options?.signal?.aborted) {
+      throw new Error(`Agent task cancelled before start: ${description.slice(0, 80)}`);
+    }
 
     const task = createTask(agentId, description, groupId);
     this.tasks.set(task.id, task);
@@ -185,6 +200,7 @@ export class AgentManager {
         task: running,
         skills: this.skills,
         memory: this.memory,
+        signal: options?.signal,
       });
       const completed: AgentTask = {
         ...running,

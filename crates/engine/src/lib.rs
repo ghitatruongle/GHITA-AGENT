@@ -8,6 +8,7 @@ mod napi;
 pub mod rig_adapter;
 
 pub mod client;
+pub mod sse;
 
 pub use client::CompletionMessage;
 pub use client::CompletionRequest;
