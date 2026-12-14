@@ -12,9 +12,10 @@ overrides:
   'body-parser@<2': '>=1.20.9 <2'
   'body-parser@>=2': '>=2.4.0 <3'
   'compression': '>=1.8.2 <2'
+  'cross-spawn': '>=7.1.1 <8'
   'decode-uri-component': '>=0.5.1 <1'
-  'dompurify': '>=3.4.17 <4'
-  'engine.io': '>=6.6.10 <7'
+  'dompurify': '>=3.5.0 <4'
+  'engine.io': '>=6.6.13 <7'
   'esbuild': '0.28.1'
   'fast-uri': '>=4.2.3 <5'
   'follow-redirects': '>=1.16.2 <2'
@@ -30,7 +31,7 @@ overrides:
   'shell-quote': '>=1.11.0 <2'
   'socket.io-parser': '4.2.7'
   'tar-fs@2.0.1': '2.1.4'
-  'ws': '8.21.0'
+  'ws': '>=8.23.0 <9'
 
 allowBuilds:
   '@swc/core': true

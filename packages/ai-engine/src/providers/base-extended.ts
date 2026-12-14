@@ -47,9 +47,15 @@ export function defineVendor(
       return spec.capabilities;
     }
 
-    // T2-H5: route fetch signal through BaseProvider.getFetchSignal (protected)
-    // via the same cast pattern as the other helpers above.
-    private getFetchSignal(options?: ChatOptions): AbortSignal | undefined {
+    // T2-H5: getFetchSignal is inherited as protected from BaseProvider.
+    // Do not add a same-named private wrapper here: it shadows the base
+    // method and causes infinite recursion. The fetch call sites below can
+    // use the inherited protected member directly when this class is
+    // compiled against BaseProvider, but defineVendor accepts an abstract
+    // provider class at the type level, so at runtime we need the base
+    // implementation on the prototype. The wrapper must therefore have a
+    // DIFFERENT name.
+    private getVendorFetchSignal(options?: ChatOptions): AbortSignal | undefined {
       return (
         this as unknown as {
           getFetchSignal: (o?: { signal?: AbortSignal }) => AbortSignal | undefined;
@@ -88,7 +94,7 @@ export function defineVendor(
         method: 'POST',
         headers,
         body: JSON.stringify(body),
-        signal: this.getFetchSignal(options),
+        signal: this.getVendorFetchSignal(options),
       });
       if (!response.ok) {
         const error = await response.text();
@@ -162,7 +168,7 @@ export function defineVendor(
         method: 'POST',
         headers: this.buildVendorHeaders(apiKey),
         body: JSON.stringify(body),
-        signal: this.getFetchSignal(options),
+        signal: this.getVendorFetchSignal(options),
       });
       if (!response.ok) {
         const error = await response.text();

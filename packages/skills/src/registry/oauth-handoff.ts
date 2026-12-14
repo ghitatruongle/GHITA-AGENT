@@ -161,7 +161,7 @@ export class KeychainStore {
     const iv = crypto.randomBytes(12);
     const salt = crypto.randomBytes(16);
     const key = crypto.scryptSync(this.masterPassword, salt, 32);
-    const cipher = crypto.createCipheriv('aes-256-gcm', key, iv);
+    const cipher = crypto.createCipheriv('aes-256-gcm', key, iv, { authTagLength: 16 });
 
     let encrypted = cipher.update(data, 'utf8', 'hex');
     encrypted += cipher.final('hex');

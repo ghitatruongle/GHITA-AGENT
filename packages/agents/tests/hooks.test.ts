@@ -567,8 +567,11 @@ describe('HookManager shell timeout kill + stdout cap (T2-H9)', () => {
         action: {
           type: 'shell',
           // Exit 2 so the accumulated stdout becomes the block reason —
-          // the observable surface for the accumulated buffer.
-          command: `process.stdout.write("x".repeat(${HOOK_STDOUT_MAX_BYTES * 2})); process.exit(2);`,
+          // the observable surface for the accumulated buffer. Exit from
+          // the write callback: stdout to a pipe is async on Linux, so an
+          // immediate process.exit() can discard the unflushed tail before
+          // the parent ever sees output past the cap.
+          command: `process.stdout.write("x".repeat(${HOOK_STDOUT_MAX_BYTES * 2}), () => process.exit(2));`,
         },
       },
     ]);

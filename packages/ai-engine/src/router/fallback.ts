@@ -670,7 +670,8 @@ export class DynamicFallbackRouter {
     // If circuit is open, push to end. TS reads the health map directly (no
     // state flip — matches the original non-mutating check) and passes the
     // flag to Rust, which owns the scoring formula.
-    const circuitOpen = !!h && h.circuitState === 'open' && Date.now() < h.circuitOpenedUntil;
+    const circuitOpen =
+      h !== undefined && h.circuitState === 'open' && Date.now() < h.circuitOpenedUntil;
     const successRate = this.getSuccessRate(target.id);
     const weight = target.weight ?? 1;
 

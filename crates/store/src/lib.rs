@@ -185,10 +185,11 @@ impl KvStore {
                 .db
                 .prepare("SELECT COUNT(*) FROM kv")
                 .map_err(|e| StoreError::Query(e.to_string()))?;
-            let count: usize = stmt
+            let count: i64 = stmt
                 .query_row([], |row| row.get(0))
                 .map_err(|e| StoreError::Query(e.to_string()))?;
-            Ok(count)
+            usize::try_from(count)
+                .map_err(|e| StoreError::Query(format!("invalid kv count {count}: {e}")))
         }
 
         #[cfg(not(feature = "addon"))]

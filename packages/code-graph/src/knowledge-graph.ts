@@ -358,7 +358,7 @@ export class KnowledgeGraph {
     const visited = new Set<string>([target.id]);
     let impactedNodes: CodeNode[] = [];
     const impactedFilesSet = new Set<string>();
-    let samplePaths: string[][] = [];
+    const samplePaths: string[][] = [];
     let riskOverride: number | undefined;
 
     try {

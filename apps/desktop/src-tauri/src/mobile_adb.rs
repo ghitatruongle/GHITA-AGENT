@@ -70,9 +70,7 @@ async fn run_adb(
     let output = tokio::time::timeout(ADB_TIMEOUT, cmd.output())
         .await
         .map_err(|_| "adb timed out (device hung or unauthorized).".to_string())?
-        .map_err(|e| {
-            format!("Failed to run adb (is the Android platform-tools on PATH?): {e}")
-        })?;
+        .map_err(|e| format!("Failed to run adb (is the Android platform-tools on PATH?): {e}"))?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         return Err(format!("adb exited with {}: {stderr}", output.status));

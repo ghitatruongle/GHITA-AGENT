@@ -21,7 +21,7 @@ addon = ["dep:napi", "dep:napi-derive", "docx", "pdf"]
 [dependencies]
 napi = { version = "2", default-features = false, features = ["compat-mode", "napi4", "dyn-symbols"], optional = true }
 napi-derive = { version = "2", optional = true }
-zip = { version = "2", default-features = false, features = ["deflate"], optional = true }
-quick-xml = { version = "0.36", optional = true }
-pdf-extract = { version = "0.7", optional = true }
+zip = { version = "9", default-features = false, features = ["deflate"], optional = true }
+quick-xml = { version = "0.42", optional = true }
+pdf-extract = { version = "0.12", optional = true }
 

@@ -251,7 +251,9 @@ export class TelepresencePortal {
    */
   public encrypt(data: Buffer | string): Buffer {
     const iv = crypto.randomBytes(12); // GCM uses 12-byte nonce
-    const cipher = crypto.createCipheriv('aes-256-gcm', this.secretKey, iv);
+    const cipher = crypto.createCipheriv('aes-256-gcm', this.secretKey, iv, {
+      authTagLength: 16,
+    });
     const input = Buffer.isBuffer(data) ? data : Buffer.from(data, 'utf8');
     const encrypted = Buffer.concat([cipher.update(input), cipher.final()]);
     const authTag = cipher.getAuthTag();

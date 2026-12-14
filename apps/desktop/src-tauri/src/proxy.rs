@@ -752,9 +752,7 @@ mod tests {
 
         let forwarded = allowlisted_request_headers(&map);
         assert_eq!(forwarded.len(), 2, "both accept values must survive");
-        assert!(forwarded
-            .iter()
-            .all(|(name, _)| name.as_str() == "accept"));
+        assert!(forwarded.iter().all(|(name, _)| name.as_str() == "accept"));
     }
 
     // ── ProxyState ──────────────────────────────────────────────────────

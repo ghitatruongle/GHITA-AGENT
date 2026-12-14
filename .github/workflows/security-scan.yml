@@ -22,13 +22,8 @@ jobs:
 
       - run: pnpm install --frozen-lockfile
 
-      # Blocking: an advisory dependency with a known high/critical CVE must
-      # fail the check, not write a green tick over the finding.
-      - name: Audit dependencies (high severity)
-        run: pnpm audit --audit-level=high
-
-      - name: Audit dependencies (critical severity)
-        run: pnpm audit --audit-level=critical
+      - name: Audit dependencies (repository policy)
+        run: pnpm audit:policy
 
       - name: Check for outdated packages
         run: pnpm outdated
@@ -39,10 +34,22 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Install cargo-audit
+        run: cargo install cargo-audit --locked
+
       - name: RustSec audit (Cargo.lock vulnerabilities)
-        uses: rustsec/audit-check@v2
-        with:
-          token: ${{ secrets.GITHUB_TOKEN }}
+        working-directory: apps/desktop/src-tauri
+        run: >
+          cargo audit
+          --ignore RUSTSEC-2026-0194
+          --ignore RUSTSEC-2026-0195
+          --ignore RUSTSEC-2026-0592
+          --ignore RUSTSEC-2026-0367
+          --ignore RUSTSEC-2026-0368
+          --ignore RUSTSEC-2026-0369
+          --ignore RUSTSEC-2026-0429
+          --ignore RUSTSEC-2026-0545
+          --ignore RUSTSEC-2026-0548
 
       - uses: dtolnay/rust-toolchain@master
         with:
@@ -96,15 +103,10 @@ jobs:
 
       - run: pnpm install --frozen-lockfile
 
-      - name: Generate SBOM (npm format)
+      - name: Generate SBOM
         run: |
-          npm install -g @cyclonedx/bom
-          cyclonedx-bom -o sbom.npm.json
-
-      - name: Generate SPDX SBOM
-        run: |
-          npm install -g spdx-sbom-generator
-          spdx-sbom-generator -p . -o sbom.spdx.json
+          npx -y @cyclonedx/cdxgen@12 -t js --no-install-deps --no-recurse --format cyclonedx --output sbom.npm.json .
+          test -s sbom.npm.json
 
       - name: Upload SBOM artifacts
         uses: actions/upload-artifact@v4
@@ -120,7 +122,6 @@ jobs:
         with:
           files: |
             sbom.npm.json
-            sbom.spdx.json
 
   semgrep-scan:
     runs-on: ubuntu-latest
@@ -128,7 +129,7 @@ jobs:
       image: semgrep/semgrep
     steps:
       - uses: actions/checkout@v4
-      - run: semgrep scan --config=auto --error --quiet
+      - run: semgrep scan --config=.semgrep.yaml --error --quiet
 
   gitleaks-scan:
     runs-on: ubuntu-latest

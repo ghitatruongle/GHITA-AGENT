@@ -647,7 +647,8 @@ function splitCommandArgv(command: string): string[] | null {
   let quoteChar: '"' | "'" | null = null;
 
   for (let i = 0; i < command.length; i++) {
-    const ch = command[i]!;
+    const ch = command[i];
+    if (ch === undefined) continue;
     if (quoteChar === "'") {
       if (ch === "'") quoteChar = null;
       else current += ch;
@@ -691,7 +692,8 @@ function splitCommandArgv(command: string): string[] | null {
 function hasUnquotedShellOperator(command: string): boolean {
   let quoteChar: '"' | "'" | null = null;
   for (let i = 0; i < command.length; i++) {
-    const ch = command[i]!;
+    const ch = command[i];
+    if (ch === undefined) continue;
     if (quoteChar === "'") {
       if (ch === "'") quoteChar = null;
       continue;
@@ -817,15 +819,17 @@ export async function runCommand(args: { command: string; timeoutMs?: number }):
   // - timeout / killSignal / hardKillTimer below are untouched: the argv
   //   child gets the same options object as the shell child did.
   const argv = splitCommandArgv(command);
+  const argvProgram = argv?.[0];
   const useArgvSpawn =
     argv !== null &&
+    argvProgram !== undefined &&
     !hasUnquotedShellOperator(command) &&
     // win32: only the quote-bearing form is broken on the shell path (and
     // only it needs argv); quote-free commands run fine under cmd.exe,
     // builtins included — keep them there.
     (process.platform !== 'win32' || command.includes('"') || command.includes("'"));
   const spawnCmd = useArgvSpawn
-    ? argv[0]!
+    ? argvProgram
     : process.platform === 'win32'
       ? process.env['ComSpec'] || 'cmd.exe'
       : '/bin/sh';
@@ -888,7 +892,7 @@ export async function runCommand(args: { command: string; timeoutMs?: number }):
     emitter.on('close', (code: number | null) => {
       clearTimeout(hardKillTimer);
       if (registry) registry.delete(emitter);
-      let output = renderOutput();
+      const output = renderOutput();
       if (code !== 0) {
         return resolve(`${output}ERROR: Command failed with code ${code}`);
       }

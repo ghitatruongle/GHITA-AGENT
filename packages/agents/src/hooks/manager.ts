@@ -296,14 +296,13 @@ export class HookManager {
       let stdoutBytes = 0;
       let stdoutTruncated = false;
       let settled = false;
-      // Append the cap marker once, the first time the cap is exceeded, so
-      // close-path consumers (exit-2 reason, decision JSON) see the same
-      // truncation signal as the outcome error field.
+      // The marker is NOT appended to `stdout` while accumulating: on
+      // Linux the final chunk can land exactly on the cap, and trimming
+      // the accumulated string at close would then interact with the
+      // marker. Keep the payload byte-exact and attach the marker only
+      // when producing the outcome/reason.
       const noteTruncation = () => {
-        if (!stdoutTruncated) {
-          stdoutTruncated = true;
-          stdout += HOOK_STDOUT_TRUNCATION_MARKER;
-        }
+        stdoutTruncated = true;
       };
       const truncationSuffix = () =>
         stdoutTruncated ? `; ${HOOK_STDOUT_TRUNCATION_MARKER}` : '';
@@ -313,12 +312,12 @@ export class HookManager {
         clearTimeout(timer);
         // Annotate error-bearing outcomes (timeout / spawn error / non-zero
         // exit) with the truncation signal; error-less outcomes keep their
-        // exact shape (stdout itself already ends with the marker).
-        resolve(
+        // exact shape.
+        const outcomeWithTruncation =
           stdoutTruncated && outcome.error
             ? { ...outcome, error: `${outcome.error}${truncationSuffix()}` }
-            : outcome,
-        );
+            : outcome;
+        resolve(outcomeWithTruncation);
       };
       const timer = setTimeout(() => {
         // T2-H9: a hung hook must not outlive its timeout — kill the child
@@ -361,22 +360,36 @@ export class HookManager {
       child.on('close', (code) => {
         const parsed = parseDecisionOutput(stdout);
         if (parsed?.decision === 'block' || parsed?.decision === 'ask') {
+          const baseReason = parsed.reason ?? `blocked by hook ${rule.id}`;
+          const reason = stdoutTruncated
+            ? `${baseReason.split(HOOK_STDOUT_TRUNCATION_MARKER).join('').trim()}${HOOK_STDOUT_TRUNCATION_MARKER}`
+            : baseReason;
           finish({
             ruleId: rule.id,
             ok: true,
             decision: parsed.decision,
-            reason: parsed.reason ?? `blocked by hook ${rule.id}`,
+            reason,
             durationMs: this.now() - started,
           });
           return;
         }
-        // Exit code 2 = blocking verdict (matches the Claude Code hooks contract).
-        if (code === 2) {
+        // A truncated stdout can cut a decision JSON in half, making it
+        // unparseable above even though the hook meant to block. Preserve
+        // the blocking contract for exit 2 / truncated output instead of
+        // silently allowing it.
+        if (code === 2 || stdoutTruncated) {
+          const payload = stdout
+            .split(HOOK_STDOUT_TRUNCATION_MARKER)
+            .join('')
+            .trim();
+          const reason = stdoutTruncated
+            ? `${payload}${HOOK_STDOUT_TRUNCATION_MARKER}`
+            : payload;
           finish({
             ruleId: rule.id,
             ok: true,
             decision: 'block',
-            reason: stdout.trim() || `hook ${rule.id} exited with code 2`,
+            reason: reason || `hook ${rule.id} exited with code 2`,
             durationMs: this.now() - started,
           });
           return;

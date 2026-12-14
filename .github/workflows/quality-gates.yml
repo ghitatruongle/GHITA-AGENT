@@ -107,8 +107,11 @@ jobs:
         # `@ghita/desktop...` = desktop + every workspace dependency, in
         # topological order — the sidecar bundle resolves dist of all of them.
         # terminal-session is imported by the smoke script directly (desktop
-        # does not depend on it), so it gets its own filter.
-        run: pnpm --filter @ghita/desktop... --filter @ghita/terminal-session... build
+        # does not depend on it), and monitoring is imported lazily by the
+        # sidecar via a relative dist path (desktop does not declare it), so
+        # both get their own filters. Without monitoring built first, the
+        # sidecar bundle step fails to resolve packages/monitoring/dist.
+        run: pnpm --filter @ghita/desktop... --filter @ghita/terminal-session... --filter @ghita/monitoring... build
 
       - name: G3 — Desktop E2E smoke (startup <2s, chat stream, edit review gate, terminal)
         run: node --import tsx scripts/desktop-smoke.mjs

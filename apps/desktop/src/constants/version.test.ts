@@ -9,18 +9,18 @@ const here = dirname(fileURLToPath(import.meta.url));
 const desktopRoot = join(here, '..', '..');
 
 describe('APP_VERSION single source (H1)', () => {
-  it('giá trị theo chu kỳ 0.0.2-alpha (owner chốt 2026-11-24)', () => {
-    expect(APP_VERSION).toBe('0.0.2-alpha');
-    expect(APP_VERSION_LABEL).toBe('v0.0.2-alpha');
+  it('giá trị theo chu kỳ 0.0.2-beta', () => {
+    expect(APP_VERSION).toBe('0.0.2-beta');
+    expect(APP_VERSION_LABEL).toBe('v0.0.2-beta');
   });
 
-  it('khớp tauri.conf.json (nguyên giá trị, gồm cả hậu tố chu kỳ)', () => {
+  it('khớp tauri.conf.json ở phần số (hậu tố chu kỳ chỉ nằm trong APP_VERSION)', () => {
     const conf = JSON.parse(
       readFileSync(join(desktopRoot, 'src-tauri', 'tauri.conf.json'), 'utf8'),
     ) as {
       version: string;
     };
-    expect(conf.version).toBe(APP_VERSION);
+    expect(conf.version).toBe(APP_VERSION.split('-')[0]);
   });
 
   it('splash.html hiển thị đúng label', () => {
