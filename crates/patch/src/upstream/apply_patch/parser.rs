@@ -633,10 +633,7 @@ fn test_hunk_resolve_path_rejects_paths_escaping_cwd() {
     });
 
     for hunk in rejected {
-        let raw = hunk
-            .path()
-            .to_string_lossy()
-            .into_owned();
+        let raw = hunk.path().to_string_lossy().into_owned();
         assert_eq!(
             hunk.resolve_path(&cwd),
             Err(PathUriParseError::JoinPathMustBeDescendant(raw)),

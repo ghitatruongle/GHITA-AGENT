@@ -1,6 +1,6 @@
 {
   "name": "@ghita/communication",
-  "version": "0.0.2-beta",
+  "version": "0.0.2",
   "private": true,
   "sideEffects": false,
   "description": "Desktop <-> Mobile communication (Socket.io) cho Ghita Agent",

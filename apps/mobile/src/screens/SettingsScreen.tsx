@@ -280,7 +280,7 @@ export function SettingsScreen({ navigation }: SettingsScreenProps): React.JSX.E
         </View>
 
         {/* Version */}
-        <Text style={styles.version}>GHITA Agent Remote v0.3.7</Text>
+        <Text style={styles.version}>GHITA Agent Remote v0.0.2</Text>
       </ScrollView>
     </SafeAreaView>
   );

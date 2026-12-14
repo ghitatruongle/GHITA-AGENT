@@ -314,34 +314,41 @@ export class FallbackManager {
 
   // SQLite Database Initialization
   
+  // Shared cost_logs schema for both the file DB and the :memory: fallback
+  // DB: the catch branch must never leave a DB without the table, or every
+  // SELECT from cost_logs would throw 'no such table'.
+  private ensureCostLogsTable(db: Database.Database): void {
+    db.exec(`
+      CREATE TABLE IF NOT EXISTS cost_logs (
+        id TEXT PRIMARY KEY,
+        session_id TEXT NOT NULL,
+        provider TEXT NOT NULL,
+        model TEXT NOT NULL,
+        prompt_tokens INTEGER NOT NULL,
+        completion_tokens INTEGER NOT NULL,
+        total_tokens INTEGER NOT NULL,
+        cost REAL NOT NULL,
+        success INTEGER NOT NULL,
+        error_message TEXT,
+        timestamp TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_cost_logs_session ON cost_logs(session_id);
+      CREATE INDEX IF NOT EXISTS idx_cost_logs_timestamp ON cost_logs(timestamp);
+    `);
+  }
+
   private initDatabase(): void {
     try {
       this.db = new Database(this.dbPath);
       this.db.pragma('journal_mode = WAL');
-
-      this.db.exec(`
-        CREATE TABLE IF NOT EXISTS cost_logs (
-          id TEXT PRIMARY KEY,
-          session_id TEXT NOT NULL,
-          provider TEXT NOT NULL,
-          model TEXT NOT NULL,
-          prompt_tokens INTEGER NOT NULL,
-          completion_tokens INTEGER NOT NULL,
-          total_tokens INTEGER NOT NULL,
-          cost REAL NOT NULL,
-          success INTEGER NOT NULL,
-          error_message TEXT,
-          timestamp TEXT NOT NULL
-        );
-        CREATE INDEX IF NOT EXISTS idx_cost_logs_session ON cost_logs(session_id);
-        CREATE INDEX IF NOT EXISTS idx_cost_logs_timestamp ON cost_logs(timestamp);
-      `);
+      this.ensureCostLogsTable(this.db);
     } catch (err: unknown) {
       const message = err instanceof Error ? err.message : String(err);
       console.warn(
         `[Failover] SQLite failed to initialize: ${message}. Running with in-memory SQLite.`,
       );
       this.db = new Database(':memory:');
+      this.ensureCostLogsTable(this.db);
     }
   }
 
@@ -445,20 +452,22 @@ budget:
       }
     }
 
-    // High quality offline fallback tokenizer
+    // Offline fallback (tiktoken unavailable): unicode (CJK/Vietnamese)
+    // words tokenize far denser than ~4 chars/token, so they keep the
+    // 1.5-char ratio; ASCII words use ceil(len/4) + 1 per word (HEAD).
     if (!text) return 0;
 
-    // Ratios for estimation: English ~ 4 chars/token, CJK/Vietnamese ~ 1.5 chars/token
     let tokens = 0;
-    const words = text.split(/\s+/);
-    for (const word of words) {
+    for (const word of text.split(/\s+/)) {
       if (!word) continue;
-      
       const hasUnicode = Array.from(word).some((char) => (char.codePointAt(0) ?? 0) > 127);
       if (hasUnicode) {
         tokens += Math.ceil(word.length / 1.5);
       } else {
-        tokens += Math.ceil(word.length / 4.0) + 1; // +1 space
+        // HEAD formula per ASCII word: ceil(len/4) + 1 (space). The brief
+        // estimateTokens(join) pass lost the +1 per word, and aggregating
+        // before ceil also changes multi-word totals — restore per-word.
+        tokens += Math.ceil(word.length / 4.0) + 1;
       }
     }
     return Math.max(1, tokens);

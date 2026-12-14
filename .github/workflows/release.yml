@@ -279,9 +279,13 @@ jobs:
         env:
           NODE_OPTIONS: --max-old-space-size=8192
       - name: Build native addons
-        run: pnpm build:native --skip-tests
+        # G0-c: pass the matrix triple explicitly (same value `tauri build`
+        # below gets via --target) so cross-arch macOS legs stage addons for
+        # the target, not the runner host. build-native exits 1 on any
+        # missing/wrong-triple addon instead of warn-continuing.
+        run: pnpm build:native --skip-tests --target ${{ matrix.target }}
       - name: Audit native addons (present, hashed, loadable)
-        run: node scripts/audit-native-load.mjs --strict
+        run: node scripts/audit-native-load.mjs --strict --triple ${{ matrix.target }}
       - name: Build signed desktop artifacts
         working-directory: apps/desktop
         # `app` must be a declared bundle so Tauri keeps the .app and emits the
@@ -397,8 +401,34 @@ jobs:
         env:
           ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
           GHITA_CI_UNSIGNED: "true"
+      - name: Rename debug-signed Android APK
+        # No ANDROID_KEYSTORE_* secrets: the fallback build above is signed
+        # with the debug keystore, so mark the asset explicitly. With the
+        # secrets configured, the signed APK keeps its original name and the
+        # upload glob below matches it unchanged.
+        if: env.ANDROID_KEYSTORE_BASE64 == ''
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+        run: |
+          APK_DIR="apps/mobile/android/app/build/outputs/apk/release"
+          found=""
+          for apk in "${APK_DIR}"/*.apk; do
+            if [ -e "${apk}" ]; then
+              found="yes"
+              mv "${apk}" "${apk%.apk}-debug-signed.apk"
+            fi
+          done
+          if [ -z "${found}" ]; then
+            echo "::error::No APK found in ${APK_DIR}"
+            exit 1
+          fi
+          echo "::warning::Android APK attached to this release is signed with the debug keystore because no release signing secrets are configured - testing only."
+          {
+            echo "### Android APK (debug-signed)"
+            echo ""
+            echo "This APK is signed with the debug keystore because no release signing secrets (ANDROID_KEYSTORE_*) are configured in this repository, so it is for testing only. Once the secrets are configured, future releases will be signed with the real release keystore."
+          } >> "${GITHUB_STEP_SUMMARY}"
       - uses: softprops/action-gh-release@v2
-        if: env.ANDROID_KEYSTORE_BASE64 != ''
         env:
           ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
         with:

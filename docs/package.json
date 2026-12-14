@@ -1,6 +1,6 @@
 {
   "name": "@ghita/docs",
-  "version": "0.0.2-beta",
+  "version": "0.0.2",
   "private": true,
   "description": "Ghita Agent documentation site (Docusaurus)",
   "scripts": {

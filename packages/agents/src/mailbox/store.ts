@@ -186,19 +186,46 @@ export class MailboxStore {
 
     if (rows.length === 0) return [];
 
+    // Parse BEFORE marking anything in_flight: a corrupt payload must not
+    // poison the whole batch (previously all rows were marked in_flight,
+    // then JSON.parse threw, leaving valid messages stuck until the
+    // visibility timeout and re-poisoning every redelivery attempt).
+    const valid: Array<{ row: (typeof rows)[number]; payload: unknown }> = [];
+    const poisoned: Array<(typeof rows)[number]> = [];
+    for (const row of rows) {
+      try {
+        valid.push({ row, payload: JSON.parse(row.payload) });
+      } catch {
+        poisoned.push(row);
+      }
+    }
+
+    // Quarantine poison rows as 'acked' (acked_at = now) so the in-flight
+    // reclaim above never selects them again — no infinite redelivery. The
+    // message row itself is kept for forensics and cleaned up later by
+    // purgeAcked like any other acked delivery.
+    const quarantine = this.db.prepare(
+      `UPDATE mailbox_deliveries
+       SET status = 'acked', acked_at = ?
+       WHERE message_id = ? AND recipient = ? AND status = 'pending'`,
+    );
+
     const txn = this.db.transaction(() => {
-      for (const row of rows) {
+      for (const { row } of valid) {
         markDelivered.run(now, row.id, agentId);
+      }
+      for (const row of poisoned) {
+        quarantine.run(now, row.id, agentId);
       }
     });
     txn();
 
-    return rows.map((row) => ({
+    return valid.map(({ row, payload }) => ({
       message: {
         id: row.id,
         from: row.sender,
         to: row.recipient,
-        payload: JSON.parse(row.payload),
+        payload,
         timestamp: row.timestamp,
         replyTo: row.reply_to ?? undefined,
         seq: row.seq,
@@ -350,16 +377,34 @@ export class MailboxStore {
   /**
    * Wait for an ask to be answered or time out. Polls the database at the
    * given interval. Returns the final ask state.
+   *
+   * `timeoutMs = 0` means "time out immediately" (unless the ask was already
+   * answered) — never wait forever. Pass `options.signal` to abort the wait
+   * externally; an already-aborted or later-aborted signal rejects with the
+   * signal's reason.
    */
-  async awaitAsk(askId: string, pollIntervalMs = 200): Promise<MailboxAsk> {
+  async awaitAsk(
+    askId: string,
+    pollIntervalMs = 200,
+    options?: { signal?: AbortSignal },
+  ): Promise<MailboxAsk> {
+    const signal = options?.signal;
+    const throwIfAborted = (): void => {
+      if (signal?.aborted) {
+        throw signal.reason ?? new Error(`Ask ${askId} wait aborted`);
+      }
+    };
+
     while (true) {
+      throwIfAborted();
       const ask = this.getAsk(askId);
       if (!ask) throw new Error(`Ask ${askId} not found`);
       if (ask.answered || ask.timedOut) return ask;
 
-      // Check timeout
+      // Check timeout. timeoutMs <= 0 times out immediately instead of
+      // waiting forever (previously `timeoutMs > 0` guard skipped it).
       const elapsed = Date.now() - ask.createdAt;
-      if (ask.timeoutMs > 0 && elapsed >= ask.timeoutMs) {
+      if (ask.timeoutMs <= 0 || elapsed >= ask.timeoutMs) {
         this.db
           .prepare('UPDATE mailbox_asks SET timed_out = 1 WHERE id = ? AND answered = 0')
           .run(askId);
@@ -370,7 +415,23 @@ export class MailboxStore {
         return timedOut;
       }
 
-      await new Promise<void>((resolve) => setTimeout(resolve, pollIntervalMs));
+      // Sleep one poll interval, but wake up promptly on abort. The timer
+      // is cleared and the listener removed so no handle/listener leaks.
+      await new Promise<void>((resolve, reject) => {
+        if (signal?.aborted) {
+          reject(signal.reason ?? new Error(`Ask ${askId} wait aborted`));
+          return;
+        }
+        const timer = setTimeout(() => {
+          signal?.removeEventListener('abort', onAbort);
+          resolve();
+        }, pollIntervalMs);
+        const onAbort = (): void => {
+          clearTimeout(timer);
+          reject(signal!.reason ?? new Error(`Ask ${askId} wait aborted`));
+        };
+        signal?.addEventListener('abort', onAbort, { once: true });
+      });
     }
   }
 

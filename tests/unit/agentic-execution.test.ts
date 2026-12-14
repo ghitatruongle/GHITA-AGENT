@@ -150,22 +150,38 @@ describe('7: Sandboxed Workspace Tools & Agentic Execution', () => {
 
     it('should integrate with the approveCommandHandler hook correctly', async () => {
       let approvedCount = 0;
+      const previousMode = globalThis.agentPermissionMode;
+      // The hook is consulted for every command in custom mode, but only
+      // for dangerous commands in auto mode. Pin custom here: in a shared
+      // single-fork worker the inherited mode could be 'auto' (left by an
+      // earlier file), which made the safe first command skip the hook
+      // entirely (approvedCount stayed 0).
+      globalThis.agentPermissionMode = 'custom';
       globalThis.approveCommandHandler = async (cmd) => {
         approvedCount++;
         return cmd.includes('allowed');
       };
 
-      const cmdAllowed =
-        process.platform === 'win32' ? 'cmd.exe /c echo allowed cmd' : 'echo "allowed cmd"';
-      const cmdBlocked =
-        process.platform === 'win32' ? 'cmd.exe /c echo blocked cmd' : 'echo "blocked cmd"';
+      try {
+        const cmdAllowed =
+          process.platform === 'win32' ? 'cmd.exe /c echo allowed cmd' : 'echo "allowed cmd"';
+        const cmdBlocked =
+          process.platform === 'win32' ? 'cmd.exe /c echo blocked cmd' : 'echo "blocked cmd"';
 
-      const allowedRes = await runCommand({ command: cmdAllowed });
-      expect(allowedRes).toContain('allowed cmd');
-      expect(approvedCount).toBe(1);
+        const allowedRes = await runCommand({ command: cmdAllowed });
+        expect(allowedRes).toContain('allowed cmd');
+        expect(approvedCount).toBe(1);
 
-      await expect(runCommand({ command: cmdBlocked })).rejects.toThrow(/Permission Denied/i);
-      expect(approvedCount).toBe(2);
+        await expect(runCommand({ command: cmdBlocked })).rejects.toThrow(/Permission Denied/i);
+        expect(approvedCount).toBe(2);
+      } finally {
+        globalThis.approveCommandHandler = null;
+        if (previousMode === undefined) {
+          delete globalThis.agentPermissionMode;
+        } else {
+          globalThis.agentPermissionMode = previousMode;
+        }
+      }
     });
   });
 

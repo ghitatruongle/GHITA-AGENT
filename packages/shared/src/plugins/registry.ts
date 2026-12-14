@@ -78,6 +78,7 @@ export class PluginRegistry {
     return (
       manifest &&
       typeof manifest.id === 'string' &&
+      PluginRegistry.isSafePluginId(manifest.id) &&
       typeof manifest.name === 'string' &&
       typeof manifest.description === 'string' &&
       typeof manifest.version === 'string' &&
@@ -87,17 +88,68 @@ export class PluginRegistry {
   }
 
   /**
-   * Get target directory path for a plugin
+   * Plugin id dùng làm tên thư mục dưới pluginsPath nên phải là một segment
+   * đường dẫn an toàn duy nhất. Whitelist khớp cách sanitize id của các
+   * registry khác (SkillHub/HubRegistry: [a-zA-Z0-9._-]) nhưng ở đây từ chối
+   * (reject) thay vì thay ký tự lạ, để id xấu không lặng lẽ trỏ sang thư mục khác.
+   * Chặn cả '.', '..', id rỗng/quá dài, ký tự phân tách đường dẫn trên mọi OS
+   * ('/', '\', ':'), ký tự điều khiển và ký tự Windows không an toàn (<>:"|?*),
+   * lẫn đường dẫn tuyệt đối (kể cả UNC) và tiền tố drive.
+   */
+  private static isSafePluginId(pluginId: unknown): pluginId is string {
+    return (
+      typeof pluginId === 'string' &&
+      pluginId.length >= 1 &&
+      pluginId.length <= 128 &&
+      pluginId !== '.' &&
+      pluginId !== '..' &&
+      !pluginId.startsWith('.') &&
+      /^[a-zA-Z0-9][a-zA-Z0-9._-]*$/.test(pluginId) &&
+      // các điều kiện trên whitelist đã chặn '/', '\', ':' và ký tự điều khiển;
+      // giữ kiểm tra tường minh này để đề phòng regex bị nới lỏng sau này
+      !pluginId.includes('/') &&
+      !pluginId.includes('\\') &&
+      !path.isAbsolute(pluginId) &&
+      !/^[a-zA-Z]:/.test(pluginId) &&
+      !pluginId.startsWith('\\\\')
+    );
+  }
+
+  /**
+   * Get target directory path for a plugin.
+   * Ném lỗi nếu pluginId không an toàn (chứa ../, đường dẫn tuyệt đối hoặc
+   * ký tự ngoài whitelist) thay vì nối đường dẫn có thể thoát khỏi pluginsPath.
    */
   public getPluginDir(pluginId: string): string {
-    return path.join(this.pluginsPath, pluginId);
+    if (!PluginRegistry.isSafePluginId(pluginId)) {
+      throw new Error(`[PluginRegistry] Blocked unsafe plugin id: ${String(pluginId)}`);
+    }
+    const resolvedBase = path.resolve(this.pluginsPath);
+    const resolvedDir = path.resolve(resolvedBase, pluginId);
+    // Phòng thủ nhiều lớp (như kiểm tra traversal ở install/runtime): kết quả
+    // đã resolve phải nằm gọn trong thư mục gốc, không phải chính thư mục gốc
+    // và không phải thư mục anh em cùng tiền tố.
+    if (
+      resolvedDir === resolvedBase ||
+      !resolvedDir.startsWith(resolvedBase + path.sep)
+    ) {
+      throw new Error(`[PluginRegistry] Blocked plugin id outside plugin directory: ${pluginId}`);
+    }
+    return resolvedDir;
   }
 
   /**
    * Get manifest for a specific plugin
    */
   public getPluginManifest(pluginId: string): PluginManifest | null {
-    const manifestPath = path.join(this.getPluginDir(pluginId), 'manifest.json');
+    // getPluginDir ném lỗi với id không an toàn; ở đây trả null thay vì ném
+    // ra ngoài (hợp đồng cũ của hàm này là trả manifest hoặc null).
+    let manifestPath: string;
+    try {
+      manifestPath = path.join(this.getPluginDir(pluginId), 'manifest.json');
+    } catch {
+      return null;
+    }
     if (fs.existsSync(manifestPath)) {
       try {
         const content = fs.readFileSync(manifestPath, 'utf8');

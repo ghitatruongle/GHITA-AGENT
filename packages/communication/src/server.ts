@@ -524,7 +524,19 @@ export class CommunicationServer {
    */
   disableGlobalCommandApproval(): void {
     (globalThis as Record<string, unknown>).approveCommandHandler = null;
+    // Resolve every pending approval as rejected so callers awaiting
+    // approveCommandHandler do not hang forever when the gate is disabled
+    // (incl. via stop()). The stored resolvers are wrapped to clearTimeout,
+    // so invoking each one also clears its 5-minute timer.
+    const pending = [...this.pendingApprovals.values()];
     this.pendingApprovals.clear();
+    for (const resolve of pending) {
+      try {
+        resolve(false);
+      } catch {
+        // Keep settling the remaining approvals even if one resolver throws.
+      }
+    }
   }
 
   // Public API

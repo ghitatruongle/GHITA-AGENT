@@ -20,8 +20,20 @@ import type {
 } from './models.js';
 import { DEFAULT_SCANNER_RULES } from './rules.js';
 
+/**
+ * Native `secscan` addon surface actually loaded via `loadNative('secscan')`
+ * (crates/secscan/src/napi.rs). Both exports are optional in the type so an
+ * older `.node` build missing one of them degrades to the JS legs below
+ * instead of throwing on a property access.
+ *
+ * Span units differ per export and MUST NOT be conflated:
+ * - `scanFast` spans are UTF-8 BYTE offsets (napi.rs:37-41) — callers have to
+ *   convert them to JS string (UTF-16 code-unit) indices before redaction.
+ * - `scanSecrets` spans are already JS string indices (UTF-16 code units,
+ *   napi.rs:364-367).
+ */
 interface SecscanNative {
-  scanFast(
+  scanFast?(
     content: string,
     rules: Array<{ id: string; pattern: string; negative?: string }>,
     withSpans?: boolean,
@@ -32,6 +44,27 @@ interface SecscanNative {
     matchStarts?: Uint32Array;
     matchEnds?: Uint32Array;
   };
+  scanSecrets?(
+    content: string,
+    rules: Array<{
+      type: string;
+      provider: string;
+      pattern: string;
+      flags?: string;
+      confidence: number;
+      description: string;
+    }>,
+    allowlist?: string[],
+  ): Array<{
+    type: string;
+    provider: string;
+    value: string;
+    start: number;
+    end: number;
+    confidence: number;
+    description: string;
+    maskedValue: string;
+  }>;
 }
 
 const DEFAULT_EXCLUDED_DIRS = new Set([
@@ -214,6 +247,41 @@ export class SecurityScanner {
     );
     if (applicable.length === 0) return findings;
 
+    // Production path (scan() lands here): native matching for the rules the
+    // Rust regex crate can express, JS line loop for the rest. The JS loop is
+    // kept verbatim as the fallback for every leg the addon cannot serve, so
+    // findings never depend on a `.node` being present. Native legs buffer
+    // into a scratch sink first: a malformed reply (scanContentNative →
+    // null) discards the scratch instead of leaving half-pushed findings.
+    const scratch: ScanFinding[] = [];
+    const jsRules = this.scanContentNative(relPath, content, applicable, scratch);
+    if (jsRules === null) {
+      this.scanContentJsLines(relPath, content, applicable, findings);
+      return findings;
+    }
+    const segStart = findings.length;
+    findings.push(...scratch);
+    if (jsRules.length > 0) this.scanContentJsLines(relPath, content, jsRules, findings);
+    // Native rows were pulled from the scratch sink ahead of the JS rows
+    // appended above, which would break the JS line-major ordering. Stable
+    // re-sort of just this call's appended segment restores it without
+    // touching any earlier sink content.
+    this.sortAppendedSegment(findings, segStart);
+    return findings;
+  }
+
+  /**
+   * Original line-by-line JS matching loop (the pre-native production path,
+   * kept intact as the fallback). One `exec` per rule per line: first match
+   * per (line, rule), `negativePattern` tested on the whole line, lines
+   * longer than 2000 chars skipped as minified/generated.
+   */
+  private scanContentJsLines(
+    relPath: string,
+    content: string,
+    rules: ScannerRule[],
+    sink: ScanFinding[],
+  ): void {
     let lineStart = 0;
     let lineNo = 1;
     while (lineStart <= content.length) {
@@ -223,21 +291,277 @@ export class SecurityScanner {
       if (line.length > 2000) {
         // minified/generated line — skip
       } else {
-        for (const rule of applicable) {
+        for (const rule of rules) {
           const m = rule.pattern.exec(line);
           if (!m) continue;
           if (rule.negativePattern?.test(line)) continue;
-          // Exact span of the match inside the line, for span redaction.
+          // Exact span of the match inside the full content (lineStart is
+          // this line's offset in content), so pushFinding redacts precisely
+          // [span.start, span.end) instead of [0, match length).
           const span =
-            typeof m.index === 'number' ? { start: m.index, end: m.index + m[0].length } : undefined;
-          this.pushFinding(findings, rule, relPath, line, lineNo, span);
+            typeof m.index === 'number'
+              ? { start: lineStart + m.index, end: lineStart + m.index + m[0].length }
+              : undefined;
+          this.pushFinding(sink, rule, relPath, line, lineNo, span, content);
         }
       }
       if (nl === -1) break;
       lineStart = nl + 1;
       lineNo += 1;
     }
-    return findings;
+  }
+
+  /**
+   * Native matching legs for `scanContent`/`scanContentFast`. Returns the
+   * rules the caller must still run through JS (look-around patterns the
+   * Rust regex crate cannot compile, plus every rule when the addon or the
+   * needed export is unavailable), or `null` when a native leg produced a
+   * result this caller must not trust (the caller then runs the full JS
+   * fallback over ALL rules and discards whatever this call already pushed
+   * into a scratch sink).
+   *
+   * Rule routing (per rule, evaluated on `pattern.source` + flags):
+   * - look-ahead/look-behind (`(?=`, `(?!`, `(?<=`, `(?<!`) → JS only; the
+   *   regex crate rejects them (napi.rs:94-101) and one bad pattern would
+   *   fail the whole combined native call.
+   * - category `secrets` with a case-insensitive flag → `scanSecrets`,
+   *   whose binding honours JS flags (napi.rs:374-401) and returns UTF-16
+   *   spans. Post-filtered to the JS line semantics (negative pattern,
+   *   >2000-char line guard) that the binding deliberately does not apply,
+   *   and to the first hit per (line, rule) like the line loop.
+   * - everything else → `scanFast` (one combined regex, negative patterns
+   *   already applied natively on the line, byte spans converted here).
+   *
+   * Findings are appended to `sink` in JS line order: native legs buffer
+   * into per-leg scratch arrays and the merge below stable-sorts by line,
+   * preserving the line-major/rule-minor order of `scanContentJsLines`.
+   */
+  private scanContentNative(
+    relPath: string,
+    content: string,
+    applicable: ScannerRule[],
+    sink: ScanFinding[],
+    fastOnly = false,
+  ): ScannerRule[] | null {
+    if (SecurityScanner.forceJsScanFast) return applicable;
+    let impl: SecscanNative;
+    try {
+      impl = loadNative<SecscanNative>('secscan', undefined as unknown as SecscanNative).impl;
+    } catch {
+      return applicable;
+    }
+    const scanFast = impl?.scanFast;
+    const scanSecrets = impl?.scanSecrets;
+    if (typeof scanFast !== 'function' && typeof scanSecrets !== 'function') return applicable;
+
+    const fastRules: ScannerRule[] = [];
+    const secretRules: ScannerRule[] = [];
+    const jsRules: ScannerRule[] = [];
+    for (const rule of applicable) {
+      if (HAS_LOOKAROUND.test(rule.pattern.source)) {
+        jsRules.push(rule);
+      } else if (
+        !fastOnly &&
+        rule.category === 'secrets' &&
+        rule.pattern.ignoreCase &&
+        typeof scanSecrets === 'function'
+      ) {
+        secretRules.push(rule);
+      } else if (typeof scanFast === 'function') {
+        fastRules.push(rule);
+      } else {
+        jsRules.push(rule);
+      }
+    }
+    // Nothing routable natively (e.g. every applicable rule is look-around):
+    // skip the addon call entirely and let the JS loop do the work.
+    if (fastRules.length === 0 && secretRules.length === 0) return applicable;
+
+    const buckets: ScanFinding[][] = [];
+    if (fastRules.length > 0) {
+      const bucket: ScanFinding[] = [];
+      if (!this.scanRulesNativeFast(relPath, content, fastRules, bucket, scanFast)) return null;
+      buckets.push(bucket);
+    }
+    if (secretRules.length > 0) {
+      const bucket: ScanFinding[] = [];
+      if (!this.scanRulesNativeSecrets(relPath, content, secretRules, bucket, scanSecrets)) {
+        return null;
+      }
+      buckets.push(bucket);
+    }
+    mergeFindingBuckets(sink, buckets);
+    return jsRules;
+  }
+
+  /**
+   * `scanFast` leg: one combined-regex pass over the whole buffer. The addon
+   * returns UTF-8 byte spans (napi.rs:37-41); they are converted to JS
+   * UTF-16 indices below — using them raw (the previous behaviour) redacts
+   * the wrong range as soon as non-ASCII text precedes a match. Returns
+   * false when the reply fails validation, so the caller falls back to JS.
+   */
+  private scanRulesNativeFast(
+    relPath: string,
+    content: string,
+    rules: ScannerRule[],
+    sink: ScanFinding[],
+    scanFast: SecscanNative['scanFast'],
+  ): boolean {
+    if (typeof scanFast !== 'function') return false;
+    let result: ReturnType<NonNullable<SecscanNative['scanFast']>>;
+    try {
+      result = scanFast(
+        content,
+        rules.map((r) => ({ id: r.id, pattern: r.pattern.source, negative: r.negativePattern?.source })),
+        true,
+      );
+    } catch {
+      // Pattern rejected by the regex crate (no partial results) → JS fallback.
+      return false;
+    }
+    const { lines, ruleIndices, evidence, matchStarts, matchEnds } = result;
+    if (
+      !lines ||
+      !ruleIndices ||
+      !evidence ||
+      lines.length !== ruleIndices.length ||
+      lines.length !== evidence.length ||
+      matchStarts?.length !== lines.length ||
+      matchEnds?.length !== lines.length
+    ) {
+      return false;
+    }
+    const spans = new Utf8ByteToUtf16Index(content);
+    let prevStart = -1;
+    let prevEnd = -1;
+    for (let i = 0; i < lines.length; i++) {
+      const rule = rules[ruleIndices[i] ?? -1];
+      const lineNo = lines[i] ?? 0;
+      if (!rule || lineNo < 1) return false;
+      const byteStart = matchStarts?.[i];
+      const byteEnd = matchEnds?.[i];
+      let span: { start: number; end: number } | undefined;
+      if (typeof byteStart === 'number' && typeof byteEnd === 'number') {
+        // Byte spans must be monotonic (the addon scans left-to-right) and
+        // land on UTF-8 character boundaries; anything else means the reply
+        // is not the byte-span contract this conversion assumes.
+        if (byteStart < prevStart || byteEnd < byteStart || byteEnd < prevEnd) return false;
+        const start = spans.convert(byteStart);
+        const end = spans.convert(byteEnd);
+        if (start === null || end === null || end < start) return false;
+        // The addon caps evidence at 200 Unicode scalar values
+        // (napi.rs:223 `chars().take(200)`), so compare code point by code
+        // point — a UTF-16 slice could split a surrogate pair and diverge.
+        const expected = [...content.slice(start, end).trim()]
+          .slice(0, MAX_EVIDENCE_LENGTH)
+          .join('');
+        if (expected !== (evidence[i] ?? '')) {
+          return false;
+        }
+        // The addon tests negatives with its own compiled copy; re-test with
+        // the JS RegExp so flag/look-around semantics stay exactly the JS
+        // loop's (a negative the regex crate rejected compiles to "no
+        // suppression" natively — napi.rs:118-124).
+        if (!this.passesNegative(rule, content, start, end)) return false;
+        span = { start, end };
+        prevStart = byteStart;
+        prevEnd = byteEnd;
+      }
+      this.pushFinding(sink, rule, relPath, evidence[i] ?? '', lineNo, span, content);
+    }
+    return true;
+  }
+
+  /**
+   * `scanSecrets` leg for `secrets` rules carrying flags `scanFast` would
+   * drop (case-insensitive): the binding honours flags and returns UTF-16
+   * spans. The binding deliberately does NOT apply scanner line semantics
+   * (napi.rs:323-330), so hits are post-filtered here: line length guard,
+   * `negativePattern` on the exact line, and first-hit-per-(line, rule)
+   * deduplication like the JS line loop. Returns false on a malformed
+   * reply so the caller falls back to JS.
+   */
+  private scanRulesNativeSecrets(
+    relPath: string,
+    content: string,
+    rules: ScannerRule[],
+    sink: ScanFinding[],
+    scanSecrets: SecscanNative['scanSecrets'],
+  ): boolean {
+    if (typeof scanSecrets !== 'function') return false;
+    let raw: ReturnType<NonNullable<SecscanNative['scanSecrets']>>;
+    try {
+      raw = scanSecrets(
+        content,
+        rules.map((r) => ({
+          type: r.id,
+          provider: r.category,
+          pattern: r.pattern.source,
+          flags: r.pattern.flags,
+          confidence: r.confidence === 'high' ? 0.9 : r.confidence === 'medium' ? 0.6 : 0.3,
+          description: r.title,
+        })),
+        [],
+      );
+    } catch {
+      // Pattern rejected by the regex crate (no partial results) → JS fallback.
+      return false;
+    }
+    if (!Array.isArray(raw)) return false;
+    const seen = new Set<string>();
+    for (const hit of raw) {
+      const rule = rules.find((r) => r.id === hit?.type);
+      if (!rule) return false;
+      const { start, end } = hit;
+      if (
+        !Number.isInteger(start) ||
+        !Number.isInteger(end) ||
+        start < 0 ||
+        end < start ||
+        end > content.length ||
+        content.slice(start, end) !== hit.value
+      ) {
+        return false;
+      }
+      const lineStart = content.lastIndexOf('\n', start - 1) + 1;
+      const nl = content.indexOf('\n', end);
+      const lineEnd = nl === -1 ? content.length : nl;
+      if (lineEnd - lineStart > 2000) continue; // minified/generated line guard
+      if (!this.passesNegative(rule, content, start, end)) continue;
+      const lineNo = countNewlines(content, 0, lineStart) + 1;
+      const dedupKey = `${rule.id}:${lineStart}`;
+      if (seen.has(dedupKey)) continue;
+      seen.add(dedupKey);
+      this.pushFinding(sink, rule, relPath, content.slice(lineStart, lineEnd), lineNo, {
+        start,
+        end,
+      }, content);
+    }
+    return true;
+  }
+
+  /**
+   * Merge ordering-fixing step for the native legs: a caller appending JS
+   * findings after this segment would break line-major order, so instead
+   * this helper re-sorts ONLY the slice `[start, sink.length)` just pushed
+   * by the native legs and leaves earlier findings in `sink` untouched.
+   */
+  private sortAppendedSegment(sink: Array<{ locations: Array<{ startLine?: number }> }>, start: number): void {
+    const seg = sink.slice(start);
+    seg.sort((a, b) => (a.locations[0]?.startLine ?? 0) - (b.locations[0]?.startLine ?? 0));
+    sink.splice(start, seg.length, ...seg);
+  }
+
+  /** `negativePattern` test on the exact line containing [start, end). */
+  private passesNegative(rule: ScannerRule, content: string, start: number, end: number): boolean {
+    const negative = rule.negativePattern;
+    if (!negative) return true;
+    const lineStart = content.lastIndexOf('\n', start - 1) + 1;
+    const nl = content.indexOf('\n', end);
+    const lineEnd = nl === -1 ? content.length : nl;
+    negative.lastIndex = 0;
+    return !negative.test(content.slice(lineStart, lineEnd));
   }
 
   scanContentFast(relPath: string, content: string, sink?: ScanFinding[]): ScanFinding[] {
@@ -248,62 +572,53 @@ export class SecurityScanner {
     );
     if (applicable.length === 0) return findings;
 
-    if (!SecurityScanner.forceJsScanFast) {
-      const bridge = loadNative<SecscanNative>('secscan', undefined as unknown as SecscanNative);
-      if (bridge.native && typeof bridge.impl.scanFast === 'function') {
-        const rules = applicable.map((r) => ({
-          id: r.id,
-          pattern: r.pattern.source,
-          negative: r.negativePattern?.source,
-        }));
-        try {
-          const result = bridge.impl.scanFast(content, rules, true);
-          for (let i = 0; i < result.lines.length; i++) {
-            const rule = applicable[result.ruleIndices[i] ?? 0];
-            if (!rule) continue;
-            const start = result.matchStarts?.[i];
-            const end = result.matchEnds?.[i];
-            const span =
-              typeof start === 'number' && typeof end === 'number' && end > start
-                ? { start, end }
-                : undefined;
-            this.pushFinding(
-              findings,
-              rule,
-              relPath,
-              result.evidence[i] ?? '',
-              result.lines[i] ?? 0,
-              span,
-              content,
-            );
-          }
-          return findings;
-        } catch {
-          // Native không hỗ trợ pattern (vd look-around) → fallback JS bên dưới.
-        }
-      }
+    // Native legs buffer into a scratch sink first: a malformed native reply
+    // mid-leg (scanContentNative → null) must not leave half-pushed findings
+    // behind — the JS fallback below re-scans every rule from scratch.
+    const scratch: ScanFinding[] = [];
+    const jsRules = this.scanContentNative(relPath, content, applicable, scratch, true);
+    if (jsRules !== null) {
+      const segStart = findings.length;
+      findings.push(...scratch);
+      if (jsRules.length > 0) this.scanContentJsFast(relPath, content, jsRules, findings);
+      this.sortAppendedSegment(findings, segStart);
+      return findings;
     }
+    this.scanContentJsFast(relPath, content, applicable, findings);
+    return findings;
+  }
 
-    const combined = new RegExp(`(?:${applicable.map((r) => r.pattern.source).join('|')})`, 'g');
+  /**
+   * Original combined-alternation JS loop (the pre-native `scanContentFast`
+   * fallback, kept intact). One global regex over the whole buffer; the
+   * first rule whose pattern accepts the matched text (and whose negative
+   * pattern rejects it on that text) owns the finding.
+   */
+  private scanContentJsFast(
+    relPath: string,
+    content: string,
+    rules: ScannerRule[],
+    sink: ScanFinding[],
+  ): void {
+    const combined = new RegExp(`(?:${rules.map((r) => r.pattern.source).join('|')})`, 'g');
     let match: RegExpExecArray | null;
     let lineNo = 1;
     let lastIndex = 0;
     while ((match = combined.exec(content)) !== null) {
-      
+
       lineNo += countNewlines(content, lastIndex, match.index);
       lastIndex = match.index;
       const matchedText = match[0];
-      const rule = applicable.find(
+      const rule = rules.find(
         (r) => r.pattern.test(matchedText) && !r.negativePattern?.test(matchedText),
       );
       if (!rule) continue;
-      this.pushFinding(findings, rule, relPath, matchedText, lineNo, {
+      this.pushFinding(sink, rule, relPath, matchedText, lineNo, {
         start: match.index,
         end: match.index + matchedText.length,
       });
       if (match.index === combined.lastIndex) combined.lastIndex++;
     }
-    return findings;
   }
 
   private pushFinding(
@@ -546,3 +861,62 @@ export function redactSecretEvidence(evidence: string): string {
 
 /** Long opaque tokens that can be credentials (keys, JWTs, connection strings). */
 const SECRET_TOKEN_PATTERN = /[A-Za-z0-9_\-+/=.]{16,}/g;
+
+/**
+ * Look-around marker: the Rust regex crate has no look-around support, so
+ * rules whose source contains one stay on the JS legs (same marker the
+ * `scanSecrets` wrapper in ai-engine uses).
+ */
+const HAS_LOOKAROUND = /\(\?[<=!]/;
+
+/**
+ * Append per-leg native buckets to `sink` in scanContentJsLines order
+ * (line-major): a stable sort by start line restores the interleaving the
+ * JS loop would have produced across legs without disturbing within-leg
+ * (position, then rule) order.
+ */
+function mergeFindingBuckets(sink: ScanFinding[], buckets: ScanFinding[][]): void {
+  const all: ScanFinding[] = [];
+  for (const bucket of buckets) all.push(...bucket);
+  all.sort(
+    (a, b) => (a.locations[0]?.startLine ?? 0) - (b.locations[0]?.startLine ?? 0),
+  );
+  sink.push(...all);
+}
+
+/**
+ * Incremental UTF-8 byte offset → JS string index (UTF-16 code units)
+ * converter for `scanFast` spans. Offsets arrive in ascending order, so the
+ * cursor only moves forward: total work is O(content) per scan instead of
+ * re-encoding per match. Returns null when an offset falls in the middle
+ * of a multi-byte character or past the end of the content — the caller
+ * treats that as a malformed native reply and falls back to JS.
+ *
+ * JS strings iterate by UTF-16 code unit while UTF-8 encodes each scalar
+ * value in 1–4 bytes; walking code points keeps both counters in lockstep
+ * (astral characters count 2 UTF-16 units, everything else 1).
+ */
+class Utf8ByteToUtf16Index {
+  private bytePos = 0;
+  private indexPos = 0;
+  private readonly byteLength: number;
+
+  constructor(private readonly content: string) {
+    // Encoded once up front so convert() stays O(1) per call after the
+    // forward walk instead of re-measuring the whole string every time.
+    this.byteLength = Buffer.byteLength(content, 'utf8');
+  }
+
+  convert(byteOffset: number): number | null {
+    if (!Number.isInteger(byteOffset) || byteOffset < this.bytePos) return null;
+    if (byteOffset > this.byteLength) return null;
+    while (this.bytePos < byteOffset) {
+      const cp = this.content.codePointAt(this.indexPos);
+      if (cp === undefined) return null;
+      this.bytePos += cp < 0x80 ? 1 : cp < 0x800 ? 2 : cp < 0x10000 ? 3 : 4;
+      this.indexPos += cp > 0xffff ? 2 : 1;
+      if (this.bytePos > byteOffset) return null; // mid-character boundary
+    }
+    return this.indexPos;
+  }
+}

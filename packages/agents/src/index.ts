@@ -187,7 +187,7 @@ export type {
 // runtime.ts (entry '@ghita/agents/runtime'); re-exported here (GĐ3-B gom
 // trùng lặp runtime.ts vs index.ts) to keep the public API unchanged.
 
-export const AGENTS_VERSION = '0.0.2-beta';
+export const AGENTS_VERSION = '0.0.2';
 
 export {
   AgentManager,

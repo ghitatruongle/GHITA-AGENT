@@ -279,30 +279,25 @@ export class SemanticDedup {
   }
 
   /**
-   * Compute cosine similarity between two vectors.
-   * Returns value in range [-1, 1]. Kept as the JS fallback and the semantic
-   * reference for the native batch contract (length mismatch → 0,
-   * zero denominator → 0).
+   * Compute cosine similarity between two vectors, in [-1, 1]. JS fallback
+   * and reference for the native batch contract: length mismatch and zero
+   * denominator → 0. The per-element order below is load-bearing — it keeps
+   * the sequential dot/norm sums identical to the pre-native loop.
    */
   cosineSimilarity(a: number[], b: number[]): number {
     if (a.length !== b.length) return 0;
-
-    let dotProduct = 0;
+    let dot = 0;
     let normA = 0;
     let normB = 0;
-
     for (let i = 0; i < a.length; i++) {
       const ai = a[i] as number;
       const bi = b[i] as number;
-      dotProduct += ai * bi;
+      dot += ai * bi;
       normA += ai * ai;
       normB += bi * bi;
     }
-
     const denominator = Math.sqrt(normA) * Math.sqrt(normB);
-    if (denominator === 0) return 0;
-
-    return dotProduct / denominator;
+    return denominator === 0 ? 0 : dot / denominator;
   }
 
   // --- Private ---

@@ -247,21 +247,43 @@ pub fn cosine_similarity(a: &[f32], b: &[f32]) -> f32 {
     if a.len() != b.len() || a.is_empty() {
         return 0.0;
     }
-    let mut dot = 0.0f32;
-    let mut norm_a = 0.0f32;
-    let mut norm_b = 0.0f32;
+    // Accumulate in f64, scaling each vector by its own max-abs first.
+    // Cosine is invariant to a positive scale per vector, and scaling
+    // keeps every term ≤ 1, so neither the dot product nor the norms can
+    // overflow to ∞ (the old f32 sums overflowed on long/large-magnitude
+    // embeddings, producing ∞/∞ = NaN scores that poisoned ranking) or
+    // underflow for tiny-magnitude vectors. Any non-finite component
+    // yields 0 instead of spreading NaN through the result set.
+    let (max_a, max_b) = a
+        .iter()
+        .zip(b.iter())
+        .fold((0.0f64, 0.0f64), |(max_a, max_b), (&va, &vb)| {
+            (max_a.max(va.abs() as f64), max_b.max(vb.abs() as f64))
+        });
+    if !max_a.is_finite() || !max_b.is_finite() || max_a == 0.0 || max_b == 0.0 {
+        return 0.0;
+    }
 
+    let mut dot = 0.0f64;
+    let mut norm_a = 0.0f64;
+    let mut norm_b = 0.0f64;
     for i in 0..a.len() {
-        let va = a[i];
-        let vb = b[i];
+        let va = a[i] as f64 / max_a;
+        let vb = b[i] as f64 / max_b;
         dot += va * vb;
         norm_a += va * va;
         norm_b += vb * vb;
     }
+    if !dot.is_finite() || !norm_a.is_finite() || !norm_b.is_finite() {
+        return 0.0;
+    }
 
     let denom = norm_a.sqrt() * norm_b.sqrt();
+    // The scaled norms of a non-zero vector are ≥ 1 (its max component
+    // maps to ±1), so the legacy 1e-9 threshold only ever fires for the
+    // zero-vector cases already returned above.
     if denom > 1e-9 {
-        dot / denom
+        (dot / denom) as f32
     } else {
         0.0
     }
@@ -285,8 +307,8 @@ pub fn cosine_batch(query: &[f64], candidates: &[Vec<f64>]) -> Vec<f64> {
     }
     // Query chunks are precomputed once for the whole batch (4-accumulator
     // reduction). Rebuilt per candidate would repeat this work 10k times.
-    let q_chunks: Vec<[f64; 4]> = query.chunks_exact(4).map(|c| [c[0], c[1], c[2], c[3]]).collect();
-    let q_tail = query.chunks_exact(4).remainder();
+    let (q_chunk_slices, q_tail) = query.as_chunks::<4>();
+    let q_chunks: Vec<[f64; 4]> = q_chunk_slices.to_vec();
     let query_norm_sq: f64 = {
         let (mut a0, mut a1, mut a2, mut a3) = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
         for qc in &q_chunks {
@@ -326,9 +348,8 @@ pub fn cosine_batch(query: &[f64], candidates: &[Vec<f64>]) -> Vec<f64> {
         let mut n1 = 0.0f64;
         let mut n2 = 0.0f64;
         let mut n3 = 0.0f64;
-        let c_chunks = candidate.chunks_exact(4);
-        let c_tail = c_chunks.remainder();
-        for (qc, cc) in q_chunks.iter().zip(c_chunks) {
+        let (c_chunks, c_tail) = candidate.as_chunks::<4>();
+        for (qc, cc) in q_chunks.iter().zip(c_chunks.iter()) {
             d0 += qc[0] * cc[0];
             d1 += qc[1] * cc[1];
             d2 += qc[2] * cc[2];
@@ -381,8 +402,8 @@ pub fn cosine_batch_flat(query: &[f64], flat: &[f64], dim: usize) -> Vec<f64> {
     }
     // Query chunks are precomputed once for the whole batch (4-accumulator
     // reduction) — identical setup to `cosine_batch`.
-    let q_chunks: Vec<[f64; 4]> = query.chunks_exact(4).map(|c| [c[0], c[1], c[2], c[3]]).collect();
-    let q_tail = query.chunks_exact(4).remainder();
+    let (q_chunk_slices, q_tail) = query.as_chunks::<4>();
+    let q_chunks: Vec<[f64; 4]> = q_chunk_slices.to_vec();
     let query_norm_sq: f64 = {
         let (mut a0, mut a1, mut a2, mut a3) = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
         for qc in &q_chunks {
@@ -414,9 +435,8 @@ pub fn cosine_batch_flat(query: &[f64], flat: &[f64], dim: usize) -> Vec<f64> {
         let mut n1 = 0.0f64;
         let mut n2 = 0.0f64;
         let mut n3 = 0.0f64;
-        let c_chunks = candidate.chunks_exact(4);
-        let c_tail = c_chunks.remainder();
-        for (qc, cc) in q_chunks.iter().zip(c_chunks) {
+        let (c_chunks, c_tail) = candidate.as_chunks::<4>();
+        for (qc, cc) in q_chunks.iter().zip(c_chunks.iter()) {
             d0 += qc[0] * cc[0];
             d1 += qc[1] * cc[1];
             d2 += qc[2] * cc[2];
@@ -531,24 +551,24 @@ fn flat_token_entries<'a>(
 /// - `unique_counts[i]` is that span's length (redundant with the offsets on
 ///   purpose: it lets the napi layer validate alignment cheaply, and mirrors
 ///   the JS `Set.size` the counts derive from).
-/// Assumes the layout is valid and each slice strictly increasing; ANY
-/// violation (length mismatch, non-zero first offset, decreasing offsets,
-/// span != count, out-of-range, unsorted/duplicate ids) returns zeros of
-/// length `unique_counts.len()` — the same fail-soft shape as
-/// `importance::shared_counts` (never panic across napi).
+///   Assumes the layout is valid and each slice strictly increasing; ANY
+///   violation (length mismatch, non-zero first offset, decreasing offsets,
+///   span != count, out-of-range, unsorted/duplicate ids) returns zeros of
+///   length `unique_counts.len()` — the same fail-soft shape as
+///   `importance::shared_counts` (never panic across napi).
 ///
 /// Semantics mirror `jaccardSimilarity` (compact.ts:678-689) exactly:
 /// - both sets empty -> 1.0; exactly one empty -> 0.0;
 /// - otherwise `intersection / union` in f64 (`union = |A| + |B| - |∩|`,
 ///   never 0 here because at least one set is non-empty).
-/// For every entry i (i != j) this counts the entries j with
-/// `jaccard(A_i, A_j) > threshold` — the STRICT comparison, matching
-/// `shared_counts`' `> 0.3` idiom (`importance.rs`). Note the two real
-/// callers compare with `>=` against their configured thresholds
-/// (dedup 0.9, merge 0.7), i.e. a pair at exactly the threshold counts
-/// there but NOT here; `jaccard_adjacency_flat` is the surface for those.
-/// Self-pairs never count. Counts are integers (JS `number[]` of small
-/// ints), so the result is `Vec<u32>`, not floats.
+///   For every entry i (i != j) this counts the entries j with
+///   `jaccard(A_i, A_j) > threshold` — the STRICT comparison, matching
+///   `shared_counts`' `> 0.3` idiom (`importance.rs`). Note the two real
+///   callers compare with `>=` against their configured thresholds
+///   (dedup 0.9, merge 0.7), i.e. a pair at exactly the threshold counts
+///   there but NOT here; `jaccard_adjacency_flat` is the surface for those.
+///   Self-pairs never count. Counts are integers (JS `number[]` of small
+///   ints), so the result is `Vec<u32>`, not floats.
 ///
 /// Algorithm: inverted-index accumulation (the sparse leg of
 /// `importance::shared_counts` / JS `jsSharedCounts`, re-derived here for the
@@ -790,7 +810,10 @@ fn is_cjk(ch: char) -> bool {
 
 /// Tokenizer: Unicode alphanumeric + CJK character bigram / unigram support.
 pub fn tokenize(text: &str) -> Vec<String> {
-    tokenize_refs(text).into_iter().map(|t| t.into_owned()).collect()
+    tokenize_refs(text)
+        .into_iter()
+        .map(|t| t.into_owned())
+        .collect()
 }
 
 /// Borrowing tokenizer with an ASCII fast path.
@@ -961,7 +984,10 @@ mod tests {
         assert_eq!(tokenize(""), Vec::<String>::new());
         assert_eq!(tokenize("--- ..."), Vec::<String>::new());
         // Non-ASCII path: Vietnamese case folding + digits + separators.
-        assert_eq!(tokenize("Tìm KIẾM 42 lần"), vec!["tìm", "kiếm", "42", "lần"]);
+        assert_eq!(
+            tokenize("Tìm KIẾM 42 lần"),
+            vec!["tìm", "kiếm", "42", "lần"]
+        );
         // CJK flushes the pending run on both sides.
         assert_eq!(tokenize("ab世cd"), vec!["ab", "世", "cd"]);
         assert_eq!(tokenize("世"), vec!["世"]);
@@ -1017,6 +1043,24 @@ mod tests {
         assert_eq!(search_results[1].0, 30); // close match
     }
 
+    /// Finite-guard regression for the single-cosine path: non-finite
+    /// components and f32-overflowing magnitudes must yield 0 (or the true
+    /// finite value), never NaN/∞ leaking into scores.
+    #[test]
+    fn cosine_single_nonfinite_and_overflow_are_guarded() {
+        assert_eq!(cosine_similarity(&[f32::NAN], &[1.0]), 0.0);
+        assert_eq!(cosine_similarity(&[f32::INFINITY], &[1.0]), 0.0);
+        assert_eq!(cosine_similarity(&[1.0], &[f32::NEG_INFINITY]), 0.0);
+        // Identical huge vectors: f32 accumulation overflowed the norms to
+        // ∞ (∞/∞ = NaN); f64 accumulation keeps the true cosine of 1.
+        let big = vec![1e30f32, 1e30, 1e30];
+        let sim = cosine_similarity(&big, &big);
+        assert!(
+            (sim - 1.0).abs() < 1e-3,
+            "identical huge vectors: sim={sim}"
+        );
+    }
+
     #[test]
     fn cosine_batch_matches_hand_computed_values() {
         // JS reference (packages/ingest/src/retrieval.ts cosineSimilarity):
@@ -1031,7 +1075,11 @@ mod tests {
         ];
         let scores = cosine_batch(&query, &candidates);
         assert_eq!(scores.len(), 3);
-        assert!((scores[0] - 1.0).abs() < 1e-12, "identical -> 1.0, got {}", scores[0]);
+        assert!(
+            (scores[0] - 1.0).abs() < 1e-12,
+            "identical -> 1.0, got {}",
+            scores[0]
+        );
         assert!(
             (scores[1] - 0.9746318461970762).abs() < 1e-12,
             "dot=32 denom=sqrt(1078), got {}",
@@ -1073,7 +1121,11 @@ mod tests {
         assert_eq!(scores[0], 0.0);
         // 14/(sqrt(14)*sqrt(14)) in f64 is 1.0 only up to a few ulp — compare
         // with a tolerance instead of bit-exact equality.
-        assert!((scores[1] - 1.0).abs() < 1e-12, "identical -> ~1.0, got {}", scores[1]);
+        assert!(
+            (scores[1] - 1.0).abs() < 1e-12,
+            "identical -> ~1.0, got {}",
+            scores[1]
+        );
     }
 
     #[test]
@@ -1081,9 +1133,21 @@ mod tests {
         let query = vec![1.0, 0.0];
         let candidates = vec![vec![0.0, 1.0], vec![-1.0, 0.0], vec![2.0, 0.0]];
         let scores = cosine_batch(&query, &candidates);
-        assert!(scores[0].abs() < 1e-12, "orthogonal -> ~0, got {}", scores[0]);
-        assert!((scores[1] + 1.0).abs() < 1e-12, "opposite -> ~-1, got {}", scores[1]);
-        assert!((scores[2] - 1.0).abs() < 1e-12, "same direction -> ~1, got {}", scores[2]);
+        assert!(
+            scores[0].abs() < 1e-12,
+            "orthogonal -> ~0, got {}",
+            scores[0]
+        );
+        assert!(
+            (scores[1] + 1.0).abs() < 1e-12,
+            "opposite -> ~-1, got {}",
+            scores[1]
+        );
+        assert!(
+            (scores[2] - 1.0).abs() < 1e-12,
+            "same direction -> ~1, got {}",
+            scores[2]
+        );
 
         // Against the pre-existing f32 single path: for ordinary values both
         // must agree closely (f64 batch vs f32 single accumulation).
@@ -1144,20 +1208,32 @@ mod tests {
     fn cosine_batch_flat_degenerate_dims_and_empty_query() {
         // dim == 0: every element counts as one empty candidate -> one 0 per
         // element (and no chunks_exact(0) panic); empty flat stays empty.
-        assert_eq!(cosine_batch_flat(&[1.0, 2.0], &[7.0, 8.0, 9.0], 0), vec![0.0, 0.0, 0.0]);
+        assert_eq!(
+            cosine_batch_flat(&[1.0, 2.0], &[7.0, 8.0, 9.0], 0),
+            vec![0.0, 0.0, 0.0]
+        );
         assert!(cosine_batch_flat(&[1.0, 2.0], &[], 0).is_empty());
 
         // Empty query with dim > 0 mismatches every slice -> zeros, length kept.
-        assert_eq!(cosine_batch_flat(&[], &[1.0, 2.0, 3.0, 4.0], 2), vec![0.0, 0.0]);
+        assert_eq!(
+            cosine_batch_flat(&[], &[1.0, 2.0, 3.0, 4.0], 2),
+            vec![0.0, 0.0]
+        );
 
         // dim != query.len() behaves like the nested length-mismatch contract.
-        assert_eq!(cosine_batch_flat(&[1.0, 2.0, 3.0], &[1.0, 2.0, 3.0, 4.0], 2), vec![0.0, 0.0]);
+        assert_eq!(
+            cosine_batch_flat(&[1.0, 2.0, 3.0], &[1.0, 2.0, 3.0, 4.0], 2),
+            vec![0.0, 0.0]
+        );
 
         // No candidates -> empty result.
         assert!(cosine_batch_flat(&[1.0, 2.0], &[], 2).is_empty());
 
         // Zero query norm -> whole batch zero, length kept.
-        assert_eq!(cosine_batch_flat(&[0.0, 0.0], &[1.0, 2.0, 3.0, 4.0], 2), vec![0.0, 0.0]);
+        assert_eq!(
+            cosine_batch_flat(&[0.0, 0.0], &[1.0, 2.0, 3.0, 4.0], 2),
+            vec![0.0, 0.0]
+        );
     }
 
     // --- Jaccard flat cores (deduplicate / groupSimilar parity) ---
@@ -1303,10 +1379,14 @@ mod tests {
         assert_eq!(edges[3 * 4 + 2], 1);
         // Just below 3/7 the first pair counts; at exactly 3/7 (f64 division
         // of the same integers) strict > excludes it.
-        let just_below = jaccard_counts_flat(&token_ids, &offsets, &unique_counts, 3.0 / 7.0 - 1e-9);
+        let just_below =
+            jaccard_counts_flat(&token_ids, &offsets, &unique_counts, 3.0 / 7.0 - 1e-9);
         assert_eq!(just_below[0], 1);
         let counts_exact = jaccard_counts_flat(&token_ids, &offsets, &unique_counts, 3.0 / 7.0);
-        assert_eq!(counts_exact[0], 0, "3/7 > 3/7 is false (f64 division parity)");
+        assert_eq!(
+            counts_exact[0], 0,
+            "3/7 > 3/7 is false (f64 division parity)"
+        );
     }
 
     #[test]
@@ -1318,7 +1398,10 @@ mod tests {
         // First offset != 0.
         assert_eq!(jaccard_counts_flat(&[1, 2], &[1, 2], &[1], 0.3), vec![0]);
         // Decreasing offsets on the second entry (end < start -> rejected).
-        assert_eq!(jaccard_counts_flat(&[1, 2], &[0, 2, 1], &[2, 0], 0.3), vec![0, 0]);
+        assert_eq!(
+            jaccard_counts_flat(&[1, 2], &[0, 2, 1], &[2, 0], 0.3),
+            vec![0, 0]
+        );
         // Span != unique_counts[i].
         assert_eq!(jaccard_counts_flat(&[1, 2], &[0, 2], &[1], 0.3), vec![0]);
         // Offset past the end of token_ids.
@@ -1328,7 +1411,10 @@ mod tests {
         // Duplicate ids inside a slice -> rejected (not sorted-unique).
         assert_eq!(jaccard_counts_flat(&[1, 1], &[0, 2], &[2], 0.3), vec![0]);
         // Adjacency twin: same fail-soft shape, n*n zeros.
-        assert_eq!(jaccard_adjacency_flat(&[1, 2], &[0, 2, 2], &[2], 0.9), vec![0]);
+        assert_eq!(
+            jaccard_adjacency_flat(&[1, 2], &[0, 2, 2], &[2], 0.9),
+            vec![0]
+        );
     }
 
     #[test]
@@ -1442,7 +1528,11 @@ mod tests {
                 oracle_adjacency(&sets, t),
                 "adjacency t={t}"
             );
-            assert!(jaccard_adjacency_flat(&token_ids, &offsets, &unique_counts, t).iter().all(|&e| e == 0));
+            assert!(
+                jaccard_adjacency_flat(&token_ids, &offsets, &unique_counts, t)
+                    .iter()
+                    .all(|&e| e == 0)
+            );
         }
         assert_eq!(
             jaccard_counts_flat(&token_ids, &offsets, &unique_counts, 1.0),
@@ -1458,12 +1548,20 @@ mod tests {
             jaccard_counts_flat(&token_ids, &offsets, &unique_counts, f64::NAN),
             vec![0; n]
         );
-        assert!(jaccard_adjacency_flat(&token_ids, &offsets, &unique_counts, f64::NAN)
-            .iter()
-            .all(|&e| e == 0));
+        assert!(
+            jaccard_adjacency_flat(&token_ids, &offsets, &unique_counts, f64::NAN)
+                .iter()
+                .all(|&e| e == 0)
+        );
         // Invalid layout still wins over the threshold <= 0 fast paths.
-        assert_eq!(jaccard_counts_flat(&[1, 2], &[0, 2, 2], &[2], -1.0), vec![0]);
-        assert_eq!(jaccard_adjacency_flat(&[1, 2], &[0, 2, 2], &[2], 0.0), vec![0]);
+        assert_eq!(
+            jaccard_counts_flat(&[1, 2], &[0, 2, 2], &[2], -1.0),
+            vec![0]
+        );
+        assert_eq!(
+            jaccard_adjacency_flat(&[1, 2], &[0, 2, 2], &[2], 0.0),
+            vec![0]
+        );
     }
 
     #[test]
@@ -1496,10 +1594,22 @@ mod tests {
         assert_eq!(jaccard_counts_flat(&[], &[0, 0], &[0], -1.0), vec![0]);
         assert_eq!(jaccard_adjacency_flat(&[], &[0, 0], &[0], 0.0), vec![0]);
         // Two empties: counts `>` needs 1.0 > t; adjacency `>=` needs 1.0 >= t.
-        assert_eq!(jaccard_counts_flat(&[], &[0, 0, 0], &[0, 0], 0.0), vec![1, 1]);
-        assert_eq!(jaccard_counts_flat(&[], &[0, 0, 0], &[0, 0], 1.0), vec![0, 0]);
-        assert_eq!(jaccard_adjacency_flat(&[], &[0, 0, 0], &[0, 0], 1.0), vec![0, 1, 1, 0]);
-        assert_eq!(jaccard_adjacency_flat(&[], &[0, 0, 0], &[0, 0], 1.5), vec![0, 0, 0, 0]);
+        assert_eq!(
+            jaccard_counts_flat(&[], &[0, 0, 0], &[0, 0], 0.0),
+            vec![1, 1]
+        );
+        assert_eq!(
+            jaccard_counts_flat(&[], &[0, 0, 0], &[0, 0], 1.0),
+            vec![0, 0]
+        );
+        assert_eq!(
+            jaccard_adjacency_flat(&[], &[0, 0, 0], &[0, 0], 1.0),
+            vec![0, 1, 1, 0]
+        );
+        assert_eq!(
+            jaccard_adjacency_flat(&[], &[0, 0, 0], &[0, 0], 1.5),
+            vec![0, 0, 0, 0]
+        );
     }
 
     #[test]

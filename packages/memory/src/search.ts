@@ -468,10 +468,35 @@ export class CrossSessionSearch {
 
   // Private Helpers
   
+  /**
+   * Single-cosine verdict for this instance: undefined = not resolved yet;
+   * null = unavailable or latched off for this instance. getNativeCosine()
+   * performs the process-wide behavioral probe (identical/orthogonal/
+   * zero-norm known answers); this instance only latches off if a later
+   * real native call throws or answers non-finite.
+   */
+  private nativeCosineProbe: ((a: number[], b: number[]) => number) | null | undefined = undefined;
+
   private cosine(a: number[], b: number[]): number {
     // Prefer the SIMD native implementation; fall back to pure JS when the
-    // memory addon is unavailable.
-    return getNativeCosine()?.(a, b) ?? cosineSimilarityJS(a, b);
+    // memory addon is unavailable, throws, or answers non-finite. The
+    // fallback is cosineSimilarityJS verbatim, so scores never change
+    // silently; a throwing/non-finite native reply additionally latches
+    // the probe off for this instance.
+    if (this.nativeCosineProbe === undefined) {
+      this.nativeCosineProbe = getNativeCosine();
+    }
+    const fn = this.nativeCosineProbe;
+    if (fn === null) return cosineSimilarityJS(a, b);
+    try {
+      const score = fn(a, b);
+      if (Number.isFinite(score)) return score;
+      this.nativeCosineProbe = null; // latch off on a non-finite reply
+      return cosineSimilarityJS(a, b);
+    } catch {
+      this.nativeCosineProbe = null; // latch off on a throwing addon
+      return cosineSimilarityJS(a, b);
+    }
   }
 
   private tokenize(text: string): Set<string> {

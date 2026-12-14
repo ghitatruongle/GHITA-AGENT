@@ -6,7 +6,10 @@
 
 import path from 'node:path';
 import { loadNative } from '@ghita/native-bridge';
+import { estimateTokens } from '@ghita/shared';
 import type { CodeEdge, CodeNode } from './types.js';
+
+export { estimateTokens };
 
 interface CodegraphNative {
   pagerank(
@@ -157,11 +160,6 @@ export function computePageRank(
 
   for (const [i, node] of nodes.entries()) scores.set(node.id, rank[i] ?? 0);
   return scores;
-}
-
-/** Rough token estimate: ~4 chars per token. */
-export function estimateTokens(text: string): number {
-  return Math.ceil(text.length / 4);
 }
 
 /**

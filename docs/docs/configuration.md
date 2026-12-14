@@ -18,7 +18,7 @@ GHITA đọc config từ nhiều nguồn (priority cao → thấp):
 ```json
 // ~/.ghita-coding-agent.json
 {
-  "version": "0.0.2-beta",
+  "version": "0.0.2",
   "providers": {
     "openai": {
       "apiKey": "${OPENAI_API_KEY}",

@@ -98,8 +98,8 @@ export function createCostMiddleware(config: CostMiddlewareConfig): {
         if (success) {
           let estimated = false;
           if (finalUsage.totalTokens === 0) {
-            // Rough estimation if provider didn't return usage — shared
-            // formula with the TokenUsageTracker (ceil(len / 4)).
+            // Estimation if provider didn't return usage — shared
+            // estimateTokens via the TokenUsageTracker helper.
             const promptText = messages.map((m) => m.content).join('\n');
             finalUsage = estimateUsageFromLength(promptText, accumulatedContent);
             estimated = true;

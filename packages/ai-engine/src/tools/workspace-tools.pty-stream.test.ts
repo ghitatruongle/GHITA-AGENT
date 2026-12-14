@@ -98,6 +98,8 @@ describe('run_command stream mode (opt-in, Track R1 P3)', () => {
   it('keeps the approval flow in front of the stream path', async () => {
     process.env['GHITA_AGENT_PTY_STREAM'] = '1';
     registerNative('pty', fakePty());
+    const previousMode = tests.agentPermissionMode;
+    const previousHandler = tests.approveCommandHandler;
     tests.agentPermissionMode = 'custom';
     tests.approveCommandHandler = async () => false;
     try {
@@ -105,8 +107,16 @@ describe('run_command stream mode (opt-in, Track R1 P3)', () => {
         /Permission Denied|rejected/,
       );
     } finally {
-      tests.agentPermissionMode = 'auto';
-      tests.approveCommandHandler = null;
+      // Restore (not hard-code) the inherited globals: in a shared
+      // single-fork worker, forcing 'auto' here leaks a mode that later
+      // files did not choose — the agentic-execution approval counter
+      // then saw 0 hook calls for a safe command.
+      if (previousMode === undefined) {
+        delete tests.agentPermissionMode;
+      } else {
+        tests.agentPermissionMode = previousMode;
+      }
+      tests.approveCommandHandler = previousHandler ?? null;
     }
   });
 });

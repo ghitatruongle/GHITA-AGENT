@@ -1,6 +1,6 @@
 {
   "name": "@ghita/shared",
-  "version": "0.0.2-beta",
+  "version": "0.0.2",
   "private": true,
   "sideEffects": false,
   "description": "Shared types, constants, utils cho Ghita Agent",
@@ -31,6 +31,7 @@
     "clean": "node -e \"const fs=require('fs'); fs.rmSync('dist',{recursive:true,force:true}); fs.readdirSync('.').filter(f=>f.endsWith('.tsbuildinfo')).forEach(f=>fs.rmSync(f,{force:true}))\""
   },
   "dependencies": {
+    "@ghita/native-bridge": "workspace:*",
     "better-sqlite3": "^12.10.0",
     "react": "^18.3.1",
     "react-dom": "^18.3.1",

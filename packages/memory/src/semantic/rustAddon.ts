@@ -126,11 +126,68 @@ export type BatchCosineArgmaxFn = (
   candidates: number[][],
 ) => BatchCosineArgmaxResult;
 
+/**
+ * One entry handed to the native `scoreEntries` kernel (decay.rs
+ * `ScoringEntry`). Field names are the napi-rs wire names: Rust
+ * snake_case fields (`text_score`, `half_life_ms`, `access_count`)
+ * arrive camelCase on the JS side — confirmed against the built
+ * `.node` (`Missing field accessCount` for snake_case input).
+ * Optional Rust fields must be OMITTED/`undefined`, never `null`:
+ * the addon rejects null for `vector`/`textScore`/`halfLifeMs`
+ * ("not an array" / "Failed to convert Null"), while `undefined`
+ * converts to `None`. (`queryVector` is the exception: both null
+ * and undefined mean "no query vector".)
+ */
+export interface ScoreEntryInput {
+  id: string;
+  timestamp: number;
+  vector?: number[] | undefined;
+  /** TS-resolved importance (relevance -> metadata.importance ->
+   * metadata._importance -> 0.5), used verbatim by the kernel. */
+  importance: number;
+  /** TS-resolved frequency signal `min(1, accessCount/10)`, verbatim. */
+  frequency: number;
+  /** JS keyword-overlap semantic score; the kernel consults it only
+   * when no vector cosine applies. */
+  textScore?: number | undefined;
+  /** Namespace-resolved per-entry half-life; the kernel falls back to
+   * the `halfLifeMs` argument when absent. */
+  halfLifeMs?: number | undefined;
+  /** Legacy raw access count: required by the wire shape, ignored by
+   * the scoring core (frequency arrives pre-resolved). */
+  accessCount: number;
+}
+
+/** One row of the native `scoreEntries` reply (`ScoredEntry`). */
+export interface ScoredEntryResult {
+  /** Index into the caller's entries array (stable tie-break). */
+  index: number;
+  id: string;
+  /** Weighted composite score. */
+  score: number;
+  recencyScore: number;
+  semanticScore: number;
+}
+
+export type ScoreEntriesFn = (
+  entries: ScoreEntryInput[],
+  queryVector: number[] | null | undefined,
+  recencyWeight: number,
+  semanticWeight: number,
+  importanceWeight: number,
+  frequencyWeight: number,
+  halfLifeMs: number,
+  now: number,
+  minScore: number,
+  limit: number,
+) => ScoredEntryResult[];
+
 type RustBindingsLike = {
   cosineSimilarity?: (a: number[], b: number[]) => number;
   batchCosineSimilarity?: (query: number[], candidates: number[][]) => number[];
   batchDecayScore?: (timestamps: number[], halfLifeMs: number, now: number) => number[];
   batchCosineArgmax?: BatchCosineArgmaxFn;
+  scoreEntries?: ScoreEntriesFn;
   HnswIndex?: new (dim: number, m?: number, efConstruction?: number) => HnswIndexLike;
 };
 
@@ -176,7 +233,30 @@ export function cosineSimilarityJS(a: number[], b: number[]): number {
 // fall back to cosineSimilarityJS when this returns null — previously the JS
 // path was hardcoded even though the native binding shipped in the same
 // package.
+//
+// The probe is behavioral, not merely "is a function": a contract-shaped
+// but wrong addon (stale ABI, swapped operands, truncated kernel) must
+// never reach a real comparison. Identical vectors must score 1,
+// orthogonal vectors 0, and a zero-norm input exactly 0. The verdict is
+// cached for the process; callers keep their own finite/throw fallback
+// for later native failures.
 let nativeCosine: ((a: number[], b: number[]) => number) | null | undefined;
+
+function probeSingleCosine(
+  fn: (a: number[], b: number[]) => number,
+): ((a: number[], b: number[]) => number) | null {
+  try {
+    const identical = fn([1, 2, 3, 4], [1, 2, 3, 4]);
+    const orthogonal = fn([1, 0], [0, 1]);
+    const zeroNorm = fn([0, 0], [1, 1]);
+    if (!Number.isFinite(identical) || Math.abs(identical - 1) > 1e-6) return null;
+    if (!Number.isFinite(orthogonal) || Math.abs(orthogonal) > 1e-6) return null;
+    if (!Number.isFinite(zeroNorm) || zeroNorm !== 0) return null;
+    return fn;
+  } catch {
+    return null;
+  }
+}
 
 export function getNativeCosine(): ((a: number[], b: number[]) => number) | null {
   if (nativeCosine !== undefined) return nativeCosine;
@@ -195,8 +275,11 @@ export function getNativeCosine(): ((a: number[], b: number[]) => number) | null
       try {
         const mod = runtimeRequire(candidate) as RustBindingsLike;
         if (mod && typeof mod.cosineSimilarity === 'function') {
-          nativeCosine = mod.cosineSimilarity;
-          return nativeCosine;
+          const probed = probeSingleCosine(mod.cosineSimilarity);
+          if (probed) {
+            nativeCosine = probed;
+            return nativeCosine;
+          }
         }
       } catch {
         // try the next candidate
@@ -248,6 +331,7 @@ let nativeBindingsCache: RustBindingsLike | null | undefined;
 let nativeBatchCosine: BatchCosineFn | null | undefined;
 let nativeBatchDecay: BatchDecayFn | null | undefined;
 let nativeBatchArgmax: BatchCosineArgmaxFn | null | undefined;
+let nativeScoreEntries: ScoreEntriesFn | null | undefined;
 
 function loadNativeBindings(): RustBindingsLike | null {
   if (nativeBindingsCache !== undefined) return nativeBindingsCache;
@@ -355,6 +439,166 @@ export function getNativeBatchArgmax(): BatchCosineArgmaxFn | null {
   }
   nativeBatchArgmax = fn;
   return fn;
+}
+
+/**
+ * Probed `scoreEntries` (the whole-entry kernel in decay.rs), or null
+ * (missing/malformed addon). The probe pins the parity contract with
+ * hand-computed expectations, so an older addon build whose wire
+ * shape or scoring semantics diverge (snake_case fields, clamped
+ * negative cosines, log-frequency, ignored per-entry half-life, ...)
+ * resolves to null and callers keep the JS loop in freshness.ts:
+ *  - a: fresh + unit cosine + importance 0.5 -> score 0.8 (0.4/0.3/0.2/0.1)
+ *  - b: one per-entry half-life old (global half-life is 1 day, the
+ *       entry carries 1000ms) + frequency field 1.0 with raw
+ *       accessCount 100 -> recency 0.5, semantic 0, score 0.3
+ *  - c: no vector, textScore 0.75 -> semanticScore 0.75, score 0.625
+ *  - d: anti-correlated vector -> semanticScore -1 (NOT clamped to 0)
+ * `minScore` is -1000 so every probe row survives the kernel filter.
+ */
+export function getNativeScoreEntries(): ScoreEntriesFn | null {
+  if (nativeScoreEntries !== undefined) return nativeScoreEntries;
+  const fn = loadNativeBindings()?.scoreEntries;
+  if (typeof fn !== 'function') {
+    nativeScoreEntries = null;
+    return null;
+  }
+  try {
+    const probeEntries: ScoreEntryInput[] = [
+      { id: 'probe-a', timestamp: 1000, vector: [1, 0], importance: 0.5, frequency: 0, accessCount: 0 },
+      { id: 'probe-b', timestamp: 0, importance: 0, frequency: 1, halfLifeMs: 1000, accessCount: 100 },
+      { id: 'probe-c', timestamp: 1000, importance: 0, frequency: 0, textScore: 0.75, accessCount: 0 },
+      { id: 'probe-d', timestamp: 1000, vector: [-1, 0], importance: 0, frequency: 0, accessCount: 0 },
+    ];
+    const probe = fn(probeEntries, [1, 0], 0.4, 0.3, 0.2, 0.1, 86_400_000, 1000, -1000, 10);
+    const near = (v: number | undefined, want: number): boolean =>
+      typeof v === 'number' && Number.isFinite(v) && Math.abs(v - want) < 1e-6;
+    if (!Array.isArray(probe) || probe.length !== probeEntries.length) {
+      nativeScoreEntries = null;
+      return null;
+    }
+    const byIndex = new Map<number, ScoredEntryResult>();
+    for (const row of probe) {
+      if (!row || byIndex.has(row.index)) {
+        nativeScoreEntries = null;
+        return null;
+      }
+      byIndex.set(row.index, row);
+    }
+    const a = byIndex.get(0);
+    const b = byIndex.get(1);
+    const c = byIndex.get(2);
+    const d = byIndex.get(3);
+    if (
+      !a || a.id !== 'probe-a' || a.index !== 0 ||
+      !near(a.recencyScore, 1) || !near(a.semanticScore, 1) || !near(a.score, 0.8) ||
+      !b || b.id !== 'probe-b' || b.index !== 1 ||
+      !near(b.recencyScore, 0.5) || !near(b.semanticScore, 0) || !near(b.score, 0.3) ||
+      !c || c.id !== 'probe-c' || c.index !== 2 ||
+      !near(c.recencyScore, 1) || !near(c.semanticScore, 0.75) || !near(c.score, 0.625) ||
+      !d || d.id !== 'probe-d' || d.index !== 3 ||
+      !near(d.recencyScore, 1) || !near(d.semanticScore, -1) || !near(d.score, 0.1)
+    ) {
+      nativeScoreEntries = null;
+      return null;
+    }
+  } catch {
+    nativeScoreEntries = null;
+    return null;
+  }
+  nativeScoreEntries = fn;
+  return fn;
+}
+
+/**
+ * Well-formed `scoreEntries` reply: an array no longer than the input,
+ * each row carrying a unique in-range `index` whose `id` matches the
+ * input entry at that index, finite score fields, and scores in
+ * non-increasing (kernel-sorted) order.
+ */
+function isWellFormedScoredEntries(
+  rows: unknown,
+  entries: readonly ScoreEntryInput[],
+): rows is ScoredEntryResult[] {
+  if (!Array.isArray(rows) || rows.length > entries.length) return false;
+  const seen = new Set<number>();
+  let prevScore = Infinity;
+  for (const row of rows as ScoredEntryResult[]) {
+    if (
+      !row ||
+      typeof row !== 'object' ||
+      !Number.isInteger(row.index) ||
+      row.index < 0 ||
+      row.index >= entries.length ||
+      seen.has(row.index) ||
+      row.id !== entries[row.index]?.id ||
+      typeof row.score !== 'number' ||
+      !Number.isFinite(row.score) ||
+      typeof row.recencyScore !== 'number' ||
+      !Number.isFinite(row.recencyScore) ||
+      typeof row.semanticScore !== 'number' ||
+      !Number.isFinite(row.semanticScore) ||
+      row.score > prevScore
+    ) {
+      return false;
+    }
+    seen.add(row.index);
+    prevScore = row.score;
+  }
+  return true;
+}
+
+/**
+ * Whole-entry native scoring (decay.rs `score_entries`): recency +
+ * semantic + importance + frequency in one rayon pass. Returns the
+ * kernel rows (already filtered by `minScore`, sorted desc with
+ * index tie-break, truncated to `limit`), or null when no validated
+ * native fn is available so the caller recomputes with its JS loop
+ * — results never change silently. A malformed reply disables the
+ * native leg for this process (probed path only). An injectable
+ * `impl` exists for equivalence tests — production callers pass
+ * nothing. Inputs must already be TS-resolved (see ScoreEntryInput);
+ * this wrapper never re-derives importance/frequency.
+ */
+export function scoreEntriesNative(
+  entries: ScoreEntryInput[],
+  queryVector: number[] | null | undefined,
+  recencyWeight: number,
+  semanticWeight: number,
+  importanceWeight: number,
+  frequencyWeight: number,
+  halfLifeMs: number,
+  now: number,
+  minScore: number,
+  limit: number,
+  impl?: ScoreEntriesFn | null,
+): ScoredEntryResult[] | null {
+  const fn = impl === undefined ? getNativeScoreEntries() : impl;
+  if (!fn) return null;
+  // Same transient-memory bound as the batch helpers: every vector
+  // element crosses NAPI as f64 and is copied to f32 in Rust.
+  let elements = queryVector?.length ?? 0;
+  for (const e of entries) elements += e.vector?.length ?? 0;
+  if (elements > NATIVE_BATCH_MAX_ELEMENTS) return null;
+  try {
+    const rows = fn(
+      entries,
+      queryVector,
+      recencyWeight,
+      semanticWeight,
+      importanceWeight,
+      frequencyWeight,
+      halfLifeMs,
+      now,
+      minScore,
+      limit,
+    );
+    if (isWellFormedScoredEntries(rows, entries)) return rows;
+  } catch {
+    // fall through to the caller's JS loop
+  }
+  if (impl === undefined) nativeScoreEntries = null;
+  return null;
 }
 
 function isWellFormedScores(scores: unknown, expected: number): scores is number[] {
@@ -986,7 +1230,8 @@ export class RustMemoryAddon {
   cosineSimilarity(a: number[], b: number[]): number {
     if (this.rustBindings?.cosineSimilarity) {
       try {
-        return this.rustBindings.cosineSimilarity(a, b);
+        const score = this.rustBindings.cosineSimilarity(a, b);
+        if (Number.isFinite(score)) return score;
       } catch {
         // fallback
       }

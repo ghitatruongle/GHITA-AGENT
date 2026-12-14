@@ -1,6 +1,6 @@
 # 🗺️ Ghita Agent — Public Roadmap
 
-> **Current version:** v0.0.2-alpha (chu kỳ mở 22/11/2026; R1–R2 + S1–S4 hoàn tất 24/11/2026)
+> **Current version:** v0.0.2 (freeze từ v0.0.2-beta 2026-12-11; đang chốt phát hành chính thức)
 > **Last updated:** 2026-11-24 — Chu kỳ v0.0.2-alpha: hấp thụ kiến trúc từ 6 dự án ít sao nhất trong `refer_project/` (PTY backend, sandbox v2, harness scoring 7 evidence states, StandardRequest + retry ladder, micro-batch stream, computer-use bridge) vào các thành phần sẵn có; review + debug toàn bộ code thay đổi (0 P0, 2 P1 đã fix, 8 P2 đã fix); gates xanh: typecheck 44/44, lint 43/43, knip 0, test 44/44, cargo 171/171 + 57/57
 
 ---

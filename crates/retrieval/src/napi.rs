@@ -240,6 +240,31 @@ pub fn split_fixed_native(
     .collect()
 }
 
+/// Split text recursively (paragraphs → fixed windows) native — mirrors the
+/// JS `splitRecursive` (`packages/ingest/src/splitters.ts`). Same default
+/// idiom as `split_fixed_native`: chunk_size 1200, overlap 100 (overlap only
+/// applies inside the oversized-paragraph fallback).
+#[napi]
+pub fn split_recursive_native(
+    text: String,
+    chunk_size: Option<u32>,
+    overlap: Option<u32>,
+) -> Vec<SplitChunkResult> {
+    core_splitters::split_recursive(
+        &text,
+        chunk_size.unwrap_or(1200) as usize,
+        overlap.unwrap_or(100) as usize,
+    )
+    .into_iter()
+    .map(|c| SplitChunkResult {
+        id: c.id,
+        text: c.text,
+        start_offset: c.start_offset.try_into().unwrap_or(u32::MAX),
+        end_offset: c.end_offset.try_into().unwrap_or(u32::MAX),
+    })
+    .collect()
+}
+
 /// Shared-token counts for memory importance scoring (v1.2.0-demo1).
 /// `tokens[i]` = sorted unique vocab-ids of entry i; `group[i]` = canonical
 /// index of the first entry sharing entry i's id. Returns per-entry counts of
@@ -316,6 +341,10 @@ pub fn jaccard_adjacency_flat(
     let ids: Vec<u32> = (0..n as u32).collect();
     QueryResult {
         ids: ids.into(),
-        scores: edges.into_iter().map(f32::from).collect::<Vec<f32>>().into(),
+        scores: edges
+            .into_iter()
+            .map(f32::from)
+            .collect::<Vec<f32>>()
+            .into(),
     }
 }

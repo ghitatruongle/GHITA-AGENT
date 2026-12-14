@@ -10,6 +10,7 @@
 
 import type { ToolDefinition, ToolExecutionResult } from './registry-types.js';
 import type { ToolRegistry } from './registry.js';
+import { estimateTokens } from '../utils/token-counter.js';
 
 export interface ProgressiveDisclosureConfig {
   /** Threshold above which progressive disclosure activates (default: 60). */
@@ -181,16 +182,16 @@ export function resolveToolsForContext(
 
 /**
  * Estimate the approximate token cost of a set of tool definitions.
- * Uses character-length heuristic (~4 chars/token) suitable for
- * comparing relative costs.
+ * Serializes name + description + JSON schema, then delegates to the shared
+ * estimator (native BPE when available, ~4 chars/token heuristic otherwise)
+ * — suitable for comparing relative costs.
  */
 export function estimateToolDefinitionsTokens(tools: ToolDefinition[]): number {
-  let chars = 0;
-  for (const t of tools) {
-    // Name + description + JSON schema serialization
-    chars += t.name.length + 2;
-    chars += t.description.length + 4;
-    chars += JSON.stringify(t.parameters).length + 8;
-  }
-  return Math.ceil(chars / 4);
+  // Serialize the real content (name + description + JSON schema) so the
+  // estimator counts actual tokens instead of a synthetic repeated-char
+  // placeholder, which BPE would tokenize very differently.
+  const serialized = tools
+    .map((t) => `${t.name}\n${t.description}\n${JSON.stringify(t.parameters)}`)
+    .join('\n');
+  return estimateTokens(serialized);
 }

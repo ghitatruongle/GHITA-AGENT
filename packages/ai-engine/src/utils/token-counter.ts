@@ -1,4 +1,3 @@
-import { createRequire } from 'node:module';
 import type { ChatMessage } from '../types.js';
 
 /** Rough chars-per-token ratios by model family */
@@ -22,25 +21,29 @@ interface TokenizerNative {
 }
 
 let _tokenizerBridge: { native: boolean; impl: TokenizerNative } | null = null;
+let _tokenizerBridgePromise: Promise<void> | null = null;
 function getTokenizerBridge() {
-  if (_tokenizerBridge === null) {
-    try {
-      const requireAt = createRequire(import.meta.url);
-      const mod = requireAt('@ghita/native-bridge') as {
-        loadNative?: (
-          name: string,
-          fallback: unknown,
-        ) => { native: boolean; impl: TokenizerNative };
-      };
-      if (mod.loadNative) {
-        _tokenizerBridge = mod.loadNative('tokenizer', undefined);
-      }
-    } catch {
-      // Fall through to JS fallback
-    }
-    if (_tokenizerBridge === null) {
-      _tokenizerBridge = { native: false, impl: undefined as unknown as TokenizerNative };
-    }
+  if (_tokenizerBridge === null && _tokenizerBridgePromise === null) {
+    // Kick off the async ESM load once. CJS require() cannot open the
+    // ESM-only "@ghita/native-bridge" (exports has no "require" condition
+    // → ERR_PACKAGE_PATH_NOT_EXPORTED, verified via createRequire probe),
+    // so the old require()-only path was silently dead and every count
+    // fell through to the chars-per-token heuristic. import() follows the
+    // "import" export condition (same pattern as the other bridges in
+    // this package, e.g. rig-bridge.ts) and loadNative() then picks up
+    // the real tokenizer .node addon or reports native:false.
+    _tokenizerBridgePromise = import('@ghita/native-bridge')
+      .then((mod) => {
+        const loadNative = (mod as { loadNative?: unknown }).loadNative as
+          | ((name: string, fallback: unknown) => { native: boolean; impl: TokenizerNative })
+          | undefined;
+        _tokenizerBridge = loadNative
+          ? loadNative('tokenizer', undefined)
+          : { native: false, impl: undefined as unknown as TokenizerNative };
+      })
+      .catch(() => {
+        _tokenizerBridge = { native: false, impl: undefined as unknown as TokenizerNative };
+      });
   }
   return _tokenizerBridge;
 }
@@ -59,13 +62,40 @@ export interface ContextWindow {
 }
 
 /**
- * Estimate token count from text using character-based heuristic or native BPE.
+ * True for model names whose BPE vocabulary the native tokenizer implements
+ * (OpenAI families: o200k / cl100k / r50k). Mirrors
+ * `EncodingFamily::from_model` in crates/tokenizer/src/lib.rs — keep in sync.
+ * Every other model (Claude/Gemini/Llama/…) has no exact native encoding and
+ * keeps the char-ratio heuristic below.
+ */
+function isOpenAiFamilyModel(model?: string): boolean {
+  if (!model) return false;
+  const lower = model.toLowerCase();
+  return (
+    lower.includes('gpt-4o') ||
+    lower.includes('o1') ||
+    lower.includes('o3') ||
+    lower.includes('gpt-4') ||
+    lower.includes('gpt-3.5') ||
+    lower.includes('r50k') ||
+    lower.includes('davinci')
+  );
+}
+
+/**
+ * Estimate token count from text using native BPE.
+ * OpenAI-family models (gpt-4o/o1/o3/gpt-4/gpt-3.5/davinci) are counted by
+ * the native tokenizer when loaded; the char-ratio heuristic is retained
+ * only for non-OpenAI families, which have no exact native encoding.
  */
 export function estimateTokens(text: string, model?: string): number {
   if (!text) return 0;
-  // v1.1.5-beta2 T1.4: use native BPE when available
   const bridge = getTokenizerBridge();
-  if (bridge && bridge.native && typeof bridge.impl?.countTokensJs === 'function') {
+  if (
+    bridge?.native &&
+    isOpenAiFamilyModel(model) &&
+    typeof bridge.impl?.countTokensJs === 'function'
+  ) {
     try {
       const family = bridge.impl.detectEncodingFamily(model ?? '');
       return bridge.impl.countTokensJs(text, family);
@@ -79,11 +109,17 @@ export function estimateTokens(text: string, model?: string): number {
 
 /**
  * Estimate total tokens for a list of messages (including role overhead).
+ * OpenAI-family models use the native message counter (per-message +4 and
+ * reply-priming +2, same overhead as the heuristic loop below); non-OpenAI
+ * families keep the heuristic loop.
  */
 export function estimateMessagesTokens(messages: ChatMessage[], model?: string): number {
-  let total = 0;
   const bridge = getTokenizerBridge();
-  if (bridge && bridge.native && typeof bridge.impl?.countMessagesTokensJs === 'function') {
+  if (
+    bridge?.native &&
+    isOpenAiFamilyModel(model) &&
+    typeof bridge.impl?.countMessagesTokensJs === 'function'
+  ) {
     try {
       const family = bridge.impl.detectEncodingFamily(model ?? '');
       const pairs = messages.map((m) => ({ role: m.role || 'user', content: m.content || '' }));
@@ -93,6 +129,7 @@ export function estimateMessagesTokens(messages: ChatMessage[], model?: string):
     }
   }
 
+  let total = 0;
   for (const msg of messages) {
     total += 4;
     total += estimateTokens(msg.content ?? '', model);

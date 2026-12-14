@@ -1,6 +1,6 @@
 {
   "name": "@ghita/ai-engine",
-  "version": "0.0.2-beta",
+  "version": "0.0.2",
   "private": true,
   "sideEffects": false,
   "description": "AI multi-provider engine cho Ghita Agent",

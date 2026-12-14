@@ -69,7 +69,7 @@ export interface MailboxAsk {
   question: string;
   /** Optional structured options for the answer. */
   options?: string[];
-  /** Timeout in ms (0 = no timeout). */
+  /** Timeout in ms (<= 0 = time out immediately unless already answered). */
   timeoutMs: number;
   /** Unix timestamp (ms) when the ask was created. */
   createdAt: number;

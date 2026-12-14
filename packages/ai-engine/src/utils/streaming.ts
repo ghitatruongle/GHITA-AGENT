@@ -1,6 +1,7 @@
 import { sleep } from '@ghita/shared';
 import type { AIStreamChunk } from '@ghita/shared';
 import type { ChatMessage } from '../types.js';
+import { estimateTokens } from './token-counter.js';
 
 export interface SmoothStreamOptions {
   delayMs?: number; // Delay in milliseconds per chunk yield
@@ -102,19 +103,16 @@ export class TokenCalculator {
   private tokenCount = 0;
 
   /**
-   * Estimates tokens for a given string using a balanced character-word heuristic.
+   * Estimates tokens for a given string. Delegates the char-based estimate to
+   * the shared estimator (native BPE when available, heuristic otherwise)
+   * but keeps the ~1.3 tokens/word floor: BPE of a single long word can be
+   * lower than the word-based estimate for wordy text, and streaming pacing
+   * relied on never under-counting word-heavy chunks.
    */
   static estimateStringTokens(text: string): number {
     if (!text) return 0;
-    const charCount = text.length;
-    const words = text.trim().split(/\s+/).filter(Boolean);
-    const wordCount = words.length;
-
-    // Heuristics: ~4 chars per token, ~1.3 tokens per word
-    const charEstimate = Math.ceil(charCount / 3.8);
-    const wordEstimate = Math.ceil(wordCount * 1.3);
-
-    return Math.max(charEstimate, wordEstimate);
+    const wordEstimate = Math.ceil(text.trim().split(/\s+/).filter(Boolean).length * 1.3);
+    return Math.max(estimateTokens(text), wordEstimate);
   }
 
   /**

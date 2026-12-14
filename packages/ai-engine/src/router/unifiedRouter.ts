@@ -176,8 +176,11 @@ export class UnifiedRouter implements AIProvider {
 
   async chat(messages: ChatMessage[], options?: ChatOptions): Promise<ChatResponse> {
     return this.fallbackManager.executeWithFailover(
-      async (model: string) => {
-        const resolvedOptions = { ...options, model };
+      async (model: string, signal?: AbortSignal) => {
+        // Forward the per-attempt abort signal (fired by the fallback
+        // manager on timeout) so providers can cancel the in-flight fetch
+        // instead of letting it run to its own long timeout.
+        const resolvedOptions = { ...options, model, signal: signal ?? options?.signal };
         const provider = this.resolveProvider(resolvedOptions);
         const adaptedMessages = this.adaptPrompts(messages, provider.type);
         const startTime = Date.now();
@@ -224,10 +227,17 @@ export class UnifiedRouter implements AIProvider {
 
     let success = false;
     let accumulatedContent = '';
+    // Once any chunk has been yielded, a mid-stream failure must not retry
+    // the next model — that would replay content the consumer already saw
+    // (same guard as `everEmitted` in orchestrator/chat.ts).
+    let hasEmitted = false;
     let finalModel = '';
     let responsePromptTokens = 0;
 
     for (const model of chain) {
+      // Reset per attempt so a failed attempt's partial content never leaks
+      // into the next model's accumulated content (mirrors orchestrator/chat.ts).
+      accumulatedContent = '';
       const resolvedOptions = { ...options, model };
       const provider = this.resolveProvider(resolvedOptions);
       const adaptedMessages = this.adaptPrompts(messages, provider.type);
@@ -239,6 +249,12 @@ export class UnifiedRouter implements AIProvider {
         let isFirstChunk = true;
 
         for await (const chunk of stream) {
+          // Caller cancellation: options.signal already reaches the provider
+          // fetch via injectKeepAlive's spread, but providers that ignore it
+          // would keep the failover loop alive — stop yielding ourselves.
+          if (options?.signal?.aborted) {
+            throw options.signal.reason ?? new Error('Chat stream aborted by caller');
+          }
           if (isFirstChunk) {
             const durationMs = Date.now() - startTime;
             this.logLatency(provider.type, chunk.model || model, startTime, durationMs, true);
@@ -246,6 +262,7 @@ export class UnifiedRouter implements AIProvider {
             finalModel = chunk.model || model;
           }
           accumulatedContent += chunk.content || '';
+          hasEmitted = true;
           yield this.adaptChunk(chunk, provider.type);
         }
 
@@ -289,6 +306,12 @@ export class UnifiedRouter implements AIProvider {
           errorMessage: err instanceof Error ? err.message : String(err),
         });
 
+        if (hasEmitted) {
+          // Chunks already reached the consumer: retrying the next model
+          // would replay the prefix, so surface the error instead of failing over.
+          throw err;
+        }
+
         console.error(
           `🔴 STREAM FAILOVER: Model ${model} failed. Error: ${err instanceof Error ? err.message : String(err)}. Switching fallback...`,
         );
@@ -296,7 +319,10 @@ export class UnifiedRouter implements AIProvider {
     }
 
     if (!success) {
-      // Local Ollama fallback for stream
+      // Local Ollama fallback for stream. Reset first: accumulatedContent
+      // may still hold a failed attempt's partial content (cost accounting
+      // below would otherwise count content from two attempts).
+      accumulatedContent = '';
       const localModel = 'ollama/qwen2.5-coder:1.5b';
       const resolvedOptions = { ...options, model: localModel };
       const provider = this.resolveProvider(resolvedOptions);
@@ -309,6 +335,10 @@ export class UnifiedRouter implements AIProvider {
         let isFirstChunk = true;
 
         for await (const chunk of stream) {
+          // Caller cancellation (see the failover loop above).
+          if (options?.signal?.aborted) {
+            throw options.signal.reason ?? new Error('Chat stream aborted by caller');
+          }
           if (isFirstChunk) {
             const durationMs = Date.now() - startTime;
             this.logLatency(provider.type, chunk.model || localModel, startTime, durationMs, true);

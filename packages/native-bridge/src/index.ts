@@ -29,8 +29,14 @@ export interface NativeModule {
   native: boolean;
   /** The native module or the JS fallback implementation. */
   impl: unknown;
-  /** Reason when falling back. */
+  /**
+   * Reason when falling back (G2). Derived from the real require() error:
+   * contains `not built` (missing) for backward compatibility, or
+   * `wrong ABI` / `corrupt` for present-but-unloadable addons.
+   */
   fallbackReason?: string;
+  /** Machine-readable fallback class (G2): missing | corrupt | wrong-ABI. */
+  fallbackKind?: 'missing' | 'corrupt' | 'wrong-ABI';
 }
 
 const registered = new Map<string, unknown>();
@@ -141,13 +147,50 @@ export function addonCandidates(name: string): string[] {
 }
 
 /**
+ * Classify a failed require() of a .node candidate (G2 — real diagnosis
+ * instead of one hardcoded "not built" string). Signals are checked in a
+ * deliberate order because Node's messages overlap:
+ *  1. wrong-ABI — the file IS a native binary but for another arch/ABI:
+ *     explicit arch words ("wrong architecture", "bad CPU type",
+ *     "wrong ELF class"/"invalid ELF header", "%1 is not a valid Win32
+ *     application", Win32 error 193 ERROR_BAD_EXE_FORMAT). Plain
+ *     "not a valid Win32 application" does NOT qualify on its own: Node
+ *     emits it for ANY non-PE file (e.g. a truncated or text stub), so
+ *     it is treated as corrupt unless an arch signal accompanies it.
+ *  2. missing — ENOENT-shaped (file vanished between existsSync and
+ *     require; defensive — normally unreachable).
+ *  3. corrupt — everything else: non-PE/truncated/empty content,
+ *     ERR_DLOPEN_FAILED without arch signals (incl. Win32 126/127 =
+ *     missing dependency / entry point), parse errors, or a napi version
+ *     mismatch (NODE_MODULE_VERSION / "compiled against a different
+ *     Node.js version"). Rebuild cleanly.
+ */
+function classifyLoadFailure(err: unknown): 'missing' | 'corrupt' | 'wrong-ABI' {
+  const code = (err as { code?: unknown } | null)?.code;
+  const message = err instanceof Error ? err.message : String(err ?? '');
+  const hasArchSignal =
+    /wrong (architecture|ELF class)|invalid ELF|bad CPU type|Mach-O|%1 is not a valid Win32 application|error code 193\b/i.test(
+      message,
+    );
+  if (code === 'ERR_DLOPEN_FAILED' && hasArchSignal) return 'wrong-ABI';
+  if (code === 'ENOENT') return 'missing';
+  return 'corrupt';
+}
+
+/**
  * Load a native addon by name; returns the fallback when unavailable.
  * Example: `loadNative('secscan', jsFallback)`.
+ *
+ * Fallback behaviour is unchanged (JS fallback returned, never throws);
+ * only the diagnosis improves (G2): `fallbackReason` + `fallbackKind`
+ * now distinguish missing / corrupt / wrong-ABI from the real require()
+ * errors instead of always claiming "not built".
  */
 export function loadNative<T>(name: string, fallback: T): NativeModule & { impl: T } {
   if (registered.has(name)) {
     return { native: true, impl: registered.get(name) as T };
   }
+  const attempts: Array<{ path: string; kind: 'corrupt' | 'wrong-ABI' | 'missing'; message: string }> = [];
   for (const candidate of addonCandidates(name)) {
     if (!existsSync(candidate) || !requireFn) continue;
     try {
@@ -155,13 +198,32 @@ export function loadNative<T>(name: string, fallback: T): NativeModule & { impl:
       const mod = requireFn(candidate) as T;
       registered.set(name, mod);
       return { native: true, impl: mod };
-    } catch {
+    } catch (err) {
+      attempts.push({
+        path: candidate,
+        kind: classifyLoadFailure(err),
+        message: err instanceof Error ? err.message : String(err),
+      });
       // fall through to the next candidate / fallback
     }
+  }
+  if (attempts.length > 0) {
+    // A present-but-unloadable addon outranks "missing": report the first
+    // candidate's real failure so operators stop rebuilding blindly.
+    const first = attempts[0] as (typeof attempts)[number];
+    const label =
+      first.kind === 'wrong-ABI' ? 'wrong ABI' : first.kind === 'missing' ? 'not built' : 'corrupt';
+    return {
+      native: false,
+      impl: fallback,
+      fallbackKind: first.kind,
+      fallbackReason: `native addon "${name}" ${label} (${first.path}): ${first.message}`,
+    };
   }
   return {
     native: false,
     impl: fallback,
+    fallbackKind: 'missing',
     fallbackReason: `native addon "${name}" not built (crates/${name}/target/release/index.node missing)`,
   };
 }
@@ -171,7 +233,7 @@ export function isAddonBuilt(name: string): boolean {
   return addonCandidates(name).some((c) => existsSync(c));
 }
 
-export const NATIVE_BRIDGE_VERSION = '0.0.2-beta';
+export const NATIVE_BRIDGE_VERSION = '0.0.2';
 
 export * from './patch.js';
 export * from './pty-native.js';

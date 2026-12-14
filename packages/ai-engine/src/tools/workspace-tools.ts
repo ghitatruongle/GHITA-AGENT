@@ -625,8 +625,12 @@ async function runViaPty(command: string, cwd: string, timeout: number): Promise
     }
 
     // Last-resort guard: the tree kill must make onExit fire promptly; settle
-    // regardless after a grace window so the tool never hangs.
-    timers.push(setTimeout(() => finish(), timeout + 10_000));
+    // regardless after a short grace window so the tool never hangs. The
+    // grace used to be 10s, which made EVERY timeout (and every addon that
+    // failed to fire onExit after a kill) take timeout+10s wall-clock; the
+    // kill path is now verified to emit onExit (pty crate regression
+    // tests), so 2s is ample headroom over the reader's EOF→on_exit path.
+    timers.push(setTimeout(() => finish(), timeout + 2_000));
   });
 }
 

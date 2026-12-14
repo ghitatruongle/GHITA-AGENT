@@ -9,9 +9,9 @@ const here = dirname(fileURLToPath(import.meta.url));
 const desktopRoot = join(here, '..', '..');
 
 describe('APP_VERSION single source (H1)', () => {
-  it('giá trị theo chu kỳ 0.0.2-beta', () => {
-    expect(APP_VERSION).toBe('0.0.2-beta');
-    expect(APP_VERSION_LABEL).toBe('v0.0.2-beta');
+  it('giá trị theo chu kỳ 0.0.2', () => {
+    expect(APP_VERSION).toBe('0.0.2');
+    expect(APP_VERSION_LABEL).toBe('v0.0.2');
   });
 
   it('khớp tauri.conf.json ở phần số (hậu tố chu kỳ chỉ nằm trong APP_VERSION)', () => {

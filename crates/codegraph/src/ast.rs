@@ -139,6 +139,16 @@ fn language(lang: Lang) -> tree_sitter::Language {
     }
 }
 
+/// Recursion ceiling for the AST walkers. Depth here tracks tree nesting
+/// (`(b)`, `(((...)))`, `a.b.c.d...`, deeply chained calls), so a hostile or
+/// machine-generated file with tens of thousands of nesting levels would
+/// overflow the native stack in walk_tsjs/walk_py/collect_py_names — an
+/// abort across the napi boundary. 512 levels is far above any hand-written
+/// file (indentation alone rarely exceeds ~50) while keeping each frame's
+/// stack footprint trivially safe; past the ceiling the walker simply stops
+/// descending (symbols collected so far stay valid).
+const MAX_WALK_DEPTH: u32 = 512;
+
 /// Parse one file's source text. Never panics on malformed input — a parse
 /// failure yields an empty FileParse (caller falls back to JS).
 pub fn parse_file(file_path: &str, content: &str) -> FileParse {
@@ -179,8 +189,10 @@ pub fn parse_file(file_path: &str, content: &str) -> FileParse {
     let root = tree.root_node();
 
     match lang {
-        Lang::Ts | Lang::Tsx | Lang::Js => walk_tsjs(&tree, root, content, None, false, &mut out),
-        Lang::Py => walk_py(&tree, root, content, None, false, &mut out),
+        Lang::Ts | Lang::Tsx | Lang::Js => {
+            walk_tsjs(&tree, root, content, None, false, 0, &mut out)
+        }
+        Lang::Py => walk_py(&tree, root, content, None, false, 0, &mut out),
     }
 
     out
@@ -362,8 +374,14 @@ fn walk_tsjs(
     content: &str,
     parent: Option<String>,
     force_exported: bool,
+    depth: u32,
     out: &mut FileParse,
 ) {
+    // Depth guard (see MAX_WALK_DEPTH): stop descending past the ceiling —
+    // symbols already emitted stay valid, no stack overflow, no abort.
+    if depth > MAX_WALK_DEPTH {
+        return;
+    }
     let qualified = |name: &str, parent: &Option<String>| match parent {
         Some(p) => format!("{p}.{name}"),
         None => name.to_string(),
@@ -376,7 +394,7 @@ fn walk_tsjs(
                 // Anonymous (`export default function () {}`) — JS walker does
                 // not emit a node but still walks the body.
                 for child in named_children(node) {
-                    walk_tsjs(_tree, child, content, None, false, out);
+                    walk_tsjs(_tree, child, content, None, false, depth + 1, out);
                 }
                 return;
             };
@@ -412,7 +430,7 @@ fn walk_tsjs(
             // JS walker recurses into function bodies too (nested defs with
             // no parent) — replicate.
             for child in named_children(node) {
-                walk_tsjs(_tree, child, content, None, false, out);
+                walk_tsjs(_tree, child, content, None, false, depth + 1, out);
             }
         }
         "lexical_declaration" | "variable_declaration" => {
@@ -429,7 +447,7 @@ fn walk_tsjs(
             // { const x = ... })` yields `x`) — replicate. Nested declarations
             // never inherit the outer export flag.
             for child in named_children(node) {
-                walk_tsjs(_tree, child, content, parent.clone(), false, out);
+                walk_tsjs(_tree, child, content, parent.clone(), false, depth + 1, out);
             }
         }
         "class_declaration" | "abstract_class_declaration" => {
@@ -441,7 +459,7 @@ fn walk_tsjs(
                     .map(named_children)
                     .unwrap_or_default()
                 {
-                    walk_tsjs(_tree, member, content, None, false, out);
+                    walk_tsjs(_tree, member, content, None, false, depth + 1, out);
                 }
                 return;
             };
@@ -474,7 +492,15 @@ fn walk_tsjs(
                 .map(named_children)
                 .unwrap_or_default()
             {
-                walk_tsjs(_tree, member, content, Some(qname.clone()), false, out);
+                walk_tsjs(
+                    _tree,
+                    member,
+                    content,
+                    Some(qname.clone()),
+                    false,
+                    depth + 1,
+                    out,
+                );
             }
         }
         "method_definition" => {
@@ -487,13 +513,13 @@ fn walk_tsjs(
             let is_accessor = raw.starts_with("get ") || raw.starts_with("set ");
             let Some(name) = field_name(node, "name", content) else {
                 for child in named_children(node) {
-                    walk_tsjs(_tree, child, content, parent.clone(), false, out);
+                    walk_tsjs(_tree, child, content, parent.clone(), false, depth + 1, out);
                 }
                 return;
             };
             if is_accessor || name == "constructor" {
                 for child in named_children(node) {
-                    walk_tsjs(_tree, child, content, parent.clone(), false, out);
+                    walk_tsjs(_tree, child, content, parent.clone(), false, depth + 1, out);
                 }
                 return;
             }
@@ -661,21 +687,29 @@ fn walk_tsjs(
                     })
                 });
             if let Some(d) = decl {
-                walk_tsjs(_tree, d, content, parent.clone(), true, out);
+                walk_tsjs(_tree, d, content, parent.clone(), true, depth + 1, out);
             }
         }
         "internal_module" => {
             // `namespace Foo { ... }` — JS walker emits no module node and
             // visits children with no parent.
             for child in named_children(node) {
-                walk_tsjs(_tree, child, content, None, false, out);
+                walk_tsjs(_tree, child, content, None, false, depth + 1, out);
             }
         }
         _ => {
             // Generic recursion for everything else (function bodies, getters,
             // decorators, if/switch blocks, ...).
             for child in named_children(node) {
-                walk_tsjs(_tree, child, content, parent.clone(), force_exported, out);
+                walk_tsjs(
+                    _tree,
+                    child,
+                    content,
+                    parent.clone(),
+                    force_exported,
+                    depth + 1,
+                    out,
+                );
             }
         }
     }
@@ -914,8 +948,14 @@ fn walk_py(
     content: &str,
     parent: Option<String>,
     force_exported: bool,
+    depth: u32,
     out: &mut FileParse,
 ) {
+    // Depth guard (see MAX_WALK_DEPTH): Python nesting (`x = [[[[...]]]]`,
+    // `a.b.c.d...`) recurses here just like the TS walker.
+    if depth > MAX_WALK_DEPTH {
+        return;
+    }
     let qualified = |name: &str, parent: &Option<String>| match parent {
         Some(p) => format!("{p}.{name}"),
         None => name.to_string(),
@@ -966,7 +1006,7 @@ fn walk_py(
                     .map(named_children)
                     .unwrap_or_default()
                 {
-                    walk_py(_tree, child, content, None, false, out);
+                    walk_py(_tree, child, content, None, false, depth + 1, out);
                 }
             }
         }
@@ -999,24 +1039,45 @@ fn walk_py(
                     .map(named_children)
                     .unwrap_or_default()
                 {
-                    walk_py(_tree, child, content, Some(qname.clone()), false, out);
+                    walk_py(
+                        _tree,
+                        child,
+                        content,
+                        Some(qname.clone()),
+                        false,
+                        depth + 1,
+                        out,
+                    );
                 }
             }
         }
         "decorated_definition" => {
             if let Some(def) = node.child_by_field_name("definition") {
-                walk_py(_tree, def, content, parent.clone(), true, out);
+                walk_py(_tree, def, content, parent.clone(), true, depth + 1, out);
             }
         }
         _ => {
             for child in named_children(node) {
-                walk_py(_tree, child, content, parent.clone(), force_exported, out);
+                walk_py(
+                    _tree,
+                    child,
+                    content,
+                    parent.clone(),
+                    force_exported,
+                    depth + 1,
+                    out,
+                );
             }
         }
     }
 }
 
-fn collect_py_names(node: Node, content: &str, out: &mut Vec<String>) {
+fn collect_py_names(node: Node, content: &str, depth: u32, out: &mut Vec<String>) {
+    // Depth guard (see MAX_WALK_DEPTH): import name chains (`a.b.c...`)
+    // recurse here too; past the ceiling names collected so far are kept.
+    if depth > MAX_WALK_DEPTH {
+        return;
+    }
     // Pre-order traversal — keeps declaration order (no stack reversal).
     for n in named_children(node) {
         match n.kind() {
@@ -1031,14 +1092,14 @@ fn collect_py_names(node: Node, content: &str, out: &mut Vec<String>) {
                     out.push(node_text(name, content).trim().to_string());
                 }
             }
-            _ => collect_py_names(n, content, out),
+            _ => collect_py_names(n, content, depth + 1, out),
         }
     }
 }
 
 fn extract_py_import(node: Node, content: &str, module: Option<String>, out: &mut FileParse) {
     let mut named: Vec<String> = Vec::new();
-    collect_py_names(node, content, &mut named);
+    collect_py_names(node, content, 0, &mut named);
 
     let (module_specifier, names): (String, Vec<String>) = match module {
         Some(m) => {
@@ -1069,6 +1130,45 @@ mod tests {
 
     fn parse(content: &str, path: &str) -> FileParse {
         parse_file(path, content)
+    }
+
+    /// Depth guard regression: a pathologically nested file must terminate
+    /// with the symbols found above the ceiling instead of overflowing the
+    /// stack (the walkers recurse per nesting level). 5000 nested parens
+    /// around a declaration would need ~5000+ stack frames pre-guard.
+    #[test]
+    fn deep_nesting_stops_at_ceiling_without_stack_overflow() {
+        let deep = format!(
+            "export function top() {{ const x = {}1{}; }}",
+            "(".repeat(5000),
+            ")".repeat(5000)
+        );
+        let out = parse(&deep, "/abs/path/deep.ts");
+        assert!(
+            out.symbols.iter().any(|s| s.name == "top"),
+            "symbols above the depth ceiling must still be collected: {:?}",
+            out.symbols
+                .iter()
+                .map(|s| s.name.as_str())
+                .collect::<Vec<_>>()
+        );
+
+        // Same shape on the Python walker (nested lists recurse identically).
+        let deep_py = format!(
+            "def top():\n    x = {}1{}\n",
+            "[".repeat(5000),
+            "]".repeat(5000)
+        );
+        let out_py = parse(&deep_py, "/abs/path/deep.py");
+        assert!(
+            out_py.symbols.iter().any(|s| s.name == "top"),
+            "python walker must survive deep nesting too: {:?}",
+            out_py
+                .symbols
+                .iter()
+                .map(|s| s.name.as_str())
+                .collect::<Vec<_>>()
+        );
     }
 
     #[test]

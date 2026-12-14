@@ -466,8 +466,11 @@ mod tests {
     }
 
     fn temp_root(tag: &str) -> PathBuf {
-        let dir = std::env::temp_dir()
-            .join(format!("ghita-patch-sandbox-test-{}-{}", std::process::id(), tag));
+        let dir = std::env::temp_dir().join(format!(
+            "ghita-patch-sandbox-test-{}-{}",
+            std::process::id(),
+            tag
+        ));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("create temp root");
         dir
@@ -602,20 +605,12 @@ mod tests {
 
         // Đọc ngoài vùng vẫn được phép theo policy đợt này.
         let bytes = rt
-            .block_on(fs.read_file(
-                &uri(&victim),
-                ReadFileOptions::default(),
-                Some(&ctx),
-            ))
+            .block_on(fs.read_file(&uri(&victim), ReadFileOptions::default(), Some(&ctx)))
             .expect("read outside writable root stays allowed");
         assert_eq!(bytes, b"keep me");
 
         let md = rt
-            .block_on(fs.get_metadata(
-                &uri(&victim),
-                GetMetadataOptions::default(),
-                Some(&ctx),
-            ))
+            .block_on(fs.get_metadata(&uri(&victim), GetMetadataOptions::default(), Some(&ctx)))
             .expect("metadata outside writable root stays allowed");
         assert!(md.is_file);
 
@@ -636,12 +631,10 @@ mod tests {
             "ghita-patch-sandbox-escape-{}.txt",
             std::process::id()
         ));
-        let _ = std::fs::remove_file(
-            allowed
-                .parent()
-                .expect("parent")
-                .join(format!("ghita-patch-sandbox-escape-{}.txt", std::process::id())),
-        );
+        let _ = std::fs::remove_file(allowed.parent().expect("parent").join(format!(
+            "ghita-patch-sandbox-escape-{}.txt",
+            std::process::id()
+        )));
         let err = rt
             .block_on(fs.write_file(
                 &uri(&escape),

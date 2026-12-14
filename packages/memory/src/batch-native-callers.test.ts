@@ -9,7 +9,12 @@ import type { MemoryEntry } from '@ghita/shared';
 import { retrieveEnhanced } from './freshness.js';
 import { EmbeddingDedup } from './compression/embedding-dedup.js';
 import type { CompressableMemoryEntry } from './compression/types.js';
-import type { BatchCosineArgmaxFn, BatchCosineFn, BatchDecayFn } from './semantic/rustAddon.js';
+import type {
+  BatchCosineArgmaxFn,
+  BatchCosineFn,
+  BatchDecayFn,
+  ScoreEntriesFn,
+} from './semantic/rustAddon.js';
 
 // --- Fake native kernels (same simulation as batch-native-helpers.test) ----
 
@@ -53,6 +58,43 @@ const fakeArgmax: BatchCosineArgmaxFn = (q, cs) => {
   return { index: best, score: bestScore };
 };
 
+// Fake whole-entry kernel (mirrors decay.rs score_entries_slice):
+// per-entry half-life, raw cosine (negatives kept) else textScore,
+// importance/frequency verbatim, inclusive minScore, score-desc
+// sort with original-index tie-break, then limit.
+const fakeScoreEntries: ScoreEntriesFn = (
+  entries,
+  queryVector,
+  recencyWeight,
+  semanticWeight,
+  importanceWeight,
+  frequencyWeight,
+  halfLifeMs,
+  now,
+  minScore,
+  limit,
+) => {
+  const scored = entries
+    .map((e, index) => {
+      const hl = e.halfLifeMs ?? halfLifeMs;
+      const recencyScore =
+        hl <= 0
+          ? 1
+          : Math.min(1, Math.max(0, Math.pow(2, -Math.max(0, now - e.timestamp) / hl)));
+      const semanticScore =
+        queryVector && e.vector ? fakeCosineOne(queryVector, e.vector) : (e.textScore ?? 0);
+      const score =
+        recencyWeight * recencyScore +
+        semanticWeight * semanticScore +
+        importanceWeight * e.importance +
+        frequencyWeight * e.frequency;
+      return { index, id: e.id, score, recencyScore, semanticScore };
+    })
+    .filter((r) => r.score >= minScore);
+  scored.sort((a, b) => b.score - a.score || a.index - b.index);
+  return scored.slice(0, limit);
+};
+
 // --- retrieveEnhanced ---------------------------------------------------------
 
 const NOW = 1_700_000_000_000;
@@ -86,7 +128,11 @@ const OPTS = {
 
 describe('retrieveEnhanced batch wiring', () => {
   it('JS fallback vs fake native: same ids, same order, scores within f32 tol', () => {
-    const js = retrieveEnhanced(makeEntries(), OPTS, { batchCosine: null, batchDecay: null });
+    const js = retrieveEnhanced(makeEntries(), OPTS, {
+      batchCosine: null,
+      batchDecay: null,
+      scoreEntries: null,
+    });
     const nat = retrieveEnhanced(makeEntries(), OPTS, {
       batchCosine: fakeBatchCosine,
       batchDecay: fakeBatchDecay,
@@ -100,11 +146,48 @@ describe('retrieveEnhanced batch wiring', () => {
   it('multi-namespace half-lives are honoured on the batch path', () => {
     // Entry b (archive, half-life 1 day, age 1 day) must decay to 0.5 —
     // the old code only batched when every entry shared one half-life.
-    const res = retrieveEnhanced(makeEntries(), OPTS, { batchCosine: null, batchDecay: null });
+    const res = retrieveEnhanced(makeEntries(), OPTS, {
+      batchCosine: null,
+      batchDecay: null,
+      scoreEntries: null,
+    });
     const b = res.find((r) => r.entry.id === 'b');
     expect(b).toBeDefined();
     // composite = 0.4*0.5 (recency) + 0.3*0 (orthogonal) + 0.2*0.5 + 0.1*0
     expect(Math.abs(b!.score - 0.3)).toBeLessThan(1e-9);
+  });
+
+  it('whole-entry scoreEntries kernel agrees with the JS loop (vector path)', () => {
+    const js = retrieveEnhanced(makeEntries(), OPTS, {
+      batchCosine: null,
+      batchDecay: null,
+      scoreEntries: null,
+    });
+    const nat = retrieveEnhanced(makeEntries(), OPTS, { scoreEntries: fakeScoreEntries });
+    expect(nat.map((r) => r.entry.id)).toEqual(js.map((r) => r.entry.id));
+    for (let i = 0; i < js.length; i++) {
+      expect(Math.abs(nat[i]!.score - js[i]!.score)).toBeLessThan(1e-6);
+    }
+  });
+
+  it('scoreEntries kernel honours the keyword token path (no queryVector)', () => {
+    const opts = { query: 'alpha beta', halfLifeMs: 7 * DAY, minScore: 0, limit: 10, now: NOW };
+    const js = retrieveEnhanced(makeEntries(), opts, { scoreEntries: null });
+    const nat = retrieveEnhanced(makeEntries(), opts, { scoreEntries: fakeScoreEntries });
+    expect(nat.map((r) => r.entry.id)).toEqual(js.map((r) => r.entry.id));
+    for (let i = 0; i < js.length; i++) {
+      expect(Math.abs(nat[i]!.score - js[i]!.score)).toBeLessThan(1e-6);
+    }
+    // 'a' matches both query tokens -> semantic 1, recency 1 -> 0.4+0.3+0.1
+    const a = nat.find((r) => r.entry.id === 'a');
+    expect(Math.abs(a!.score - 0.8)).toBeLessThan(1e-9);
+  });
+
+  it('malformed scoreEntries reply falls back to the JS loop', () => {
+    const broken: ScoreEntriesFn = () => [{ index: 99, id: 'x', score: 1, recencyScore: 1, semanticScore: 1 }];
+    const js = retrieveEnhanced(makeEntries(), OPTS, { scoreEntries: null });
+    const nat = retrieveEnhanced(makeEntries(), OPTS, { scoreEntries: broken });
+    expect(nat.map((r) => [r.entry.id, r.score])).toEqual(js.map((r) => [r.entry.id, r.score]));
   });
 });
 

@@ -1,6 +1,6 @@
 {
   "name": "@ghita/desktop",
-  "version": "0.0.2-beta",
+  "version": "0.0.2",
   "private": true,
   "description": "Ghita Agent — Desktop App (Tauri + React)",
   "type": "module",

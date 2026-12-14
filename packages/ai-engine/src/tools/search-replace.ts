@@ -14,6 +14,7 @@
 //   3. Lỗi phải HÀNH ĐỘNG ĐƯỢC: nói khối nào hỏng, kèm dòng gần nhất trong file.
 
 import { readFileSync } from 'node:fs';
+import { loadNative } from '@ghita/native-bridge';
 import { ensureInSandbox } from './workspace-tools.js';
 import {
   FileEditCheckpointer,
@@ -43,6 +44,61 @@ export interface SearchMatch {
   strategy: MatchStrategy;
   /** Điểm sim khi khớp nhờ tầng fuzzy (0.95–<1.0). */
   sim?: number;
+}
+
+/**
+ * Native `match_search` của crates/patch (search_replace.rs, export qua
+ * napi.rs) — port thuần của cascade dưới đây. Addon vắng mặt (chưa build,
+ * máy yếu) hoặc API lệch shape → giữ nguyên bản TS: đổi hành vi không bao
+ * giờ được âm thầm thay đổi chỉ vì có .node cũ nằm trong cây.
+ */
+interface NativeSearchMatchModule {
+  matchSearch(content: string, search: string): SearchMatch | null | undefined;
+}
+
+const SEARCH_MATCH_STRATEGIES: ReadonlySet<string> = new Set([
+  'exact',
+  'strip-whitespace',
+  'strip-blank-first-line',
+  'ellipsis',
+  'fuzzy',
+]);
+
+/**
+ * Cached sau lần probe đầu thấy native hợp lệ. Chưa thấy (addon vắng/xe cũ
+ * không có matchSearch) thì probe lại mỗi lần gọi — `loadNative` tự cache
+ * addon đã load, nên chi phí thêm vào chỉ là vài existsSync trên đường
+ * fallback; đổi lại module được đăng ký muộn (test seams) vẫn ăn được.
+ */
+let nativeSearchMatch: NativeSearchMatchModule['matchSearch'] | undefined;
+
+function tryNativeMatchSearch(content: string, search: string): SearchMatch | null | undefined {
+  if (!nativeSearchMatch) {
+    try {
+      const loaded = loadNative<NativeSearchMatchModule>('patch', {
+        matchSearch: () => undefined,
+      });
+      const fn = loaded.impl.matchSearch;
+      nativeSearchMatch = loaded.native && typeof fn === 'function' ? fn : undefined;
+    } catch {
+      nativeSearchMatch = undefined;
+    }
+  }
+  if (!nativeSearchMatch) return undefined;
+  try {
+    const m = nativeSearchMatch(content, search);
+    if (m === undefined || m === null) return m ?? null;
+    if (
+      typeof m.text !== 'string' ||
+      !SEARCH_MATCH_STRATEGIES.has(m.strategy) ||
+      (m.sim !== undefined && (typeof m.sim !== 'number' || !Number.isFinite(m.sim)))
+    ) {
+      return undefined;
+    }
+    return { text: m.text, strategy: m.strategy as MatchStrategy, ...(m.sim !== undefined ? { sim: m.sim } : {}) };
+  } catch {
+    return undefined;
+  }
 }
 
 /** Một khối edit của model. */
@@ -126,7 +182,7 @@ function stripLeadingWhitespaceMatch(content: string, search: string): string | 
 function stripBlankFirstLineMatch(content: string, search: string): string | null {
   const stripped = search.replace(/^\s*\n/, '');
   if (stripped === search) return null;
-  return matchSearch(content, stripped)?.text ?? null;
+  return matchSearchTs(content, stripped)?.text ?? null;
 }
 
 /**
@@ -166,6 +222,12 @@ function isLineAligned(content: string, at: number, len: number): boolean {
  * Trả `null` nếu không khớp — KHÔNG đoán bừa, vì thay nhầm còn tệ hơn không thay.
  */
 export function matchSearch(content: string, search: string): SearchMatch | null {
+  const native = tryNativeMatchSearch(content, search);
+  if (native !== undefined) return native;
+  return matchSearchTs(content, search);
+}
+
+function matchSearchTs(content: string, search: string): SearchMatch | null {
   // 1. Khớp thẳng. Nếu nó nằm giữa dòng (model quên thụt đầu) thì nới ra
   //    cả dòng để giữ nguyên thụt đầu của file khi thay. Ưu tiên chỗ khớp
   //    TRỌN DÒNG; chỗ khớp giữa token (vd "xreturn") là chỗ sai — nới ra cả

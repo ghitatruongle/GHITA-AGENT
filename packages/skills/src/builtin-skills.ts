@@ -465,7 +465,7 @@ export function createBuiltinSkills(): SkillDefinition[] {
           return fail('Only SELECT queries are allowed for safety.');
         if (!adapters.terminal?.runCommand) return missingAdapter('Terminal');
         const r = await adapters.terminal.runCommand(
-          `sqlite3 ${database} ${escapeShellArg(query)}`,
+          `sqlite3 ${escapeShellArg(database)} ${escapeShellArg(query)}`,
           { cwd, signal },
         );
         return {
@@ -502,7 +502,12 @@ export function createBuiltinSkills(): SkillDefinition[] {
         const url = readString(input, 'url');
         if (!url) return fail('Missing required input: url');
         if (!adapters.terminal?.runCommand) return missingAdapter('Terminal');
-        const method = readString(input, 'method') ?? 'GET';
+        const method = (readString(input, 'method') ?? 'GET').toUpperCase();
+        // method goes into the command string unquoted (no spaces allowed):
+        // keep it to the standard HTTP verbs instead of escaping free text.
+        if (!['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'HEAD', 'OPTIONS'].includes(method)) {
+          return fail(`Unsupported HTTP method: ${method}`);
+        }
         const headers = readString(input, 'headers');
         const body = readString(input, 'body');
         let cmd = `curl -s -X ${method}`;
@@ -616,7 +621,7 @@ export function createBuiltinSkills(): SkillDefinition[] {
         const path = readString(input, 'path');
         const watch = readBoolean(input, 'watch');
         let cmd = escapeShellArg(framework);
-        if (path) cmd += ` ${path}`;
+        if (path) cmd += ` ${escapeShellArg(path)}`;
         if (watch) cmd += ' --watch';
         const r = await adapters.terminal.runCommand(cmd, { cwd, signal });
         return {
@@ -653,8 +658,8 @@ export function createBuiltinSkills(): SkillDefinition[] {
         if (!adapters.terminal?.runCommand) return missingAdapter('Terminal');
         const path = readString(input, 'path') ?? '.';
         const extension = readString(input, 'extension');
-        let cmd = `rg ${escapeShellArg(query)} ${path}`;
-        if (extension) cmd += ` -g "*.${escapeShellArg(extension)}"`;
+        let cmd = `rg ${escapeShellArg(query)} ${escapeShellArg(path)}`;
+        if (extension) cmd += ` -g ${escapeShellArg(`*.${extension}`)}`;
         const r = await adapters.terminal.runCommand(cmd, { cwd, timeoutMs: 10000, signal });
         return {
           success: r.exitCode === 0,

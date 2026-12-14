@@ -1,7 +1,12 @@
-// JS↔Rust parity for ingest splitters (BUG-001/BUG-004 regression, v1.2.0-demo1).
-// Loads splitters twice — once with the native bridge forced off (JS reference),
-// once with it on (Rust addon when built) — and asserts identical chunking.
-// On machines without the built addon both paths are JS → trivially equal (CI-safe).
+// Golden-fixture regression for ingest splitters (BUG-001/BUG-004, v1.2.0-demo1).
+// FROZEN golden literals captured from the JS fallback (bridge forced off via
+// loadSplitters(false)) on 2026-12-13. The native path is NO LONGER compared
+// against a live JS oracle here: these literals pin the current JS-fallback
+// output so a later narrowing of splitFixed/splitMarkdown in splitters.ts
+// (next execution round) is caught by a diff instead of silently tracking a
+// moving oracle. Regenerate ONLY by re-running the JS fallback on these exact
+// fixtures and pasting the new literals — never by hand-editing expectations
+// to match a changed implementation without review.
 
 import { describe, it, expect, vi } from 'vitest';
 import type { ChunkingOptions } from './types.js';
@@ -36,18 +41,215 @@ const FIXTURES: Array<{ name: string; text: string; options?: ChunkingOptions }>
   { name: 'whitespace only', text: '   \n\n  ' },
 ];
 
-describe('splitters JS↔Rust parity (BUG-001/BUG-004)', () => {
+// Golden outputs of the JS fallback (bridge off) for both splitters, captured
+// verbatim. Keyed by fixture name. null = "no golden pinned" (must not happen:
+// every FIXTURES entry must have one — the lookup below throws otherwise).
+const GOLDEN: Record<string, { fixed: string[]; markdown: string[] }> = {
+  "ascii markdown": {
+    fixed: [
+      "# Title\n\npara one\n\n## Sub\n\npara two",
+    ],
+    markdown: [
+      "## Title\n\npara one",
+      "## Sub\n\npara two",
+    ],
+  },
+  "h4 not heading": {
+    fixed: [
+      "#### nope\nbody text here",
+    ],
+    markdown: [
+      "#### nope\nbody text here",
+    ],
+  },
+  "heading only": {
+    fixed: [
+      "## Solo\n\n## Next\nbody",
+    ],
+    markdown: [
+      "## Solo",
+      "## Next\n\nbody",
+    ],
+  },
+  "cjk fixed": {
+    fixed: [
+      "中文测试：中文文本的中文分词与拆分处理。中文测试：中文文本的中文分词与拆分处理。",
+      "分处理。中文测试：中文文本的中文分词与拆分处理。中文测试：中文文本的中文分词与拆",
+      "分词与拆分处理。中文测试：中文文本的中文分词与拆分处理。中文测试：中文文本的中文",
+      "本的中文分词与拆分处理。中文测试：中文文本的中文分词与拆分处理。中文测试：中文文",
+      "：中文文本的中文分词与拆分处理。中文测试：中文文本的中文分词与拆分处理。中文测试",
+      "中文测试：中文文本的中文分词与拆分处理。中文测试：中文文本的中文分词与拆分处理。",
+      "分处理。中文测试：中文文本的中文分词与拆分处理。中文测试：中文文本的中文分词与拆",
+      "分词与拆分处理。中文测试：中文文本的中文分词与拆分处理。中文测试：中文文本的中文",
+      "本的中文分词与拆分处理。中文测试：中文文本的中文分词与拆分处理。中文测试：中文文",
+      "：中文文本的中文分词与拆分处理。中文测试：中文文本的中文分词与拆分处理。中文测试",
+      "中文测试：中文文本的中文分词与拆分处理。中文测试：中文文本的中文分词与拆分处理。",
+    ],
+    markdown: [
+      "中文测试：中文文本的中文分词与拆分处理。中文测试：中文文本的中文分词与拆分处理。",
+      "分处理。中文测试：中文文本的中文分词与拆分处理。中文测试：中文文本的中文分词与拆",
+      "分词与拆分处理。中文测试：中文文本的中文分词与拆分处理。中文测试：中文文本的中文",
+      "本的中文分词与拆分处理。中文测试：中文文本的中文分词与拆分处理。中文测试：中文文",
+      "：中文文本的中文分词与拆分处理。中文测试：中文文本的中文分词与拆分处理。中文测试",
+      "中文测试：中文文本的中文分词与拆分处理。中文测试：中文文本的中文分词与拆分处理。",
+      "分处理。中文测试：中文文本的中文分词与拆分处理。中文测试：中文文本的中文分词与拆",
+      "分词与拆分处理。中文测试：中文文本的中文分词与拆分处理。中文测试：中文文本的中文",
+      "本的中文分词与拆分处理。中文测试：中文文本的中文分词与拆分处理。中文测试：中文文",
+      "：中文文本的中文分词与拆分处理。中文测试：中文文本的中文分词与拆分处理。中文测试",
+      "中文测试：中文文本的中文分词与拆分处理。中文测试：中文文本的中文分词与拆分处理。",
+    ],
+  },
+  "vietnamese fixed": {
+    fixed: [
+      "Xin chào thế giới tiếng Việt có dấu. ",
+      " có dấu. Xin chào thế giới tiếng Việt",
+      "iếng Việt có dấu. Xin chào thế giới t",
+      "hế giới tiếng Việt có dấu. Xin chào t",
+      "in chào thế giới tiếng Việt có dấu. X",
+      "có dấu. Xin chào thế giới tiếng Việt ",
+      "ếng Việt có dấu. Xin chào thế giới ti",
+      "ế giới tiếng Việt có dấu. Xin chào th",
+      "n chào thế giới tiếng Việt có dấu. Xi",
+      "ó dấu. Xin chào thế giới tiếng Việt c",
+      "ng Việt có dấu. Xin chào thế giới tiế",
+      " giới tiếng Việt có dấu. Xin chào thế",
+      " chào thế giới tiếng Việt có dấu. Xin",
+      " dấu. Xin chào thế giới tiếng Việt có",
+      "g Việt có dấu. Xin chào thế giới tiến",
+      "giới tiếng Việt có dấu. Xin chào thế ",
+      "chào thế giới tiếng Việt có dấu. Xin ",
+      "dấu. Xin chào thế giới tiếng Việt có ",
+      " Việt có dấu. Xin chào thế giới tiếng",
+      "iới tiếng Việt có dấu. Xin chào thế g",
+      "hào thế giới tiếng Việt có dấu. Xin c",
+      "ấu. Xin chào thế giới tiếng Việt có d",
+      "Việt có dấu. Xin chào thế giới tiếng ",
+      "ới tiếng Việt có dấu. Xin chào thế gi",
+      "ào thế giới tiếng Việt có dấu. Xin ch",
+      "u. Xin chào thế giới tiếng Việt có dấ",
+      "iệt có dấu. Xin chào thế giới tiếng V",
+      "i tiếng Việt có dấu. Xin chào thế giớ",
+      "o thế giới tiếng Việt có dấu. Xin chà",
+      ". Xin chào thế giới tiếng Việt có dấu",
+      "ệt có dấu. Xin chào thế giới tiếng Vi",
+      " tiếng Việt có dấu. Xin chào thế giới",
+      " thế giới tiếng Việt có dấu. Xin chào",
+      " Xin chào thế giới tiếng Việt có dấu.",
+      "t có dấu. Xin chào thế giới tiếng Việ",
+      "tiếng Việt có dấu. Xin chào thế giới ",
+      "thế giới tiếng Việt có dấu. Xin chào ",
+      "Xin chào thế giới tiếng Việt có dấu. ",
+      " có dấu. Xin chào thế giới tiếng Việt",
+      "iếng Việt có dấu. ",
+    ],
+    markdown: [
+      "Xin chào thế giới tiếng Việt có dấu. ",
+      " có dấu. Xin chào thế giới tiếng Việt",
+      "iếng Việt có dấu. Xin chào thế giới t",
+      "hế giới tiếng Việt có dấu. Xin chào t",
+      "in chào thế giới tiếng Việt có dấu. X",
+      "có dấu. Xin chào thế giới tiếng Việt ",
+      "ếng Việt có dấu. Xin chào thế giới ti",
+      "ế giới tiếng Việt có dấu. Xin chào th",
+      "n chào thế giới tiếng Việt có dấu. Xi",
+      "ó dấu. Xin chào thế giới tiếng Việt c",
+      "ng Việt có dấu. Xin chào thế giới tiế",
+      " giới tiếng Việt có dấu. Xin chào thế",
+      " chào thế giới tiếng Việt có dấu. Xin",
+      " dấu. Xin chào thế giới tiếng Việt có",
+      "g Việt có dấu. Xin chào thế giới tiến",
+      "giới tiếng Việt có dấu. Xin chào thế ",
+      "chào thế giới tiếng Việt có dấu. Xin ",
+      "dấu. Xin chào thế giới tiếng Việt có ",
+      " Việt có dấu. Xin chào thế giới tiếng",
+      "iới tiếng Việt có dấu. Xin chào thế g",
+      "hào thế giới tiếng Việt có dấu. Xin c",
+      "ấu. Xin chào thế giới tiếng Việt có d",
+      "Việt có dấu. Xin chào thế giới tiếng ",
+      "ới tiếng Việt có dấu. Xin chào thế gi",
+      "ào thế giới tiếng Việt có dấu. Xin ch",
+      "u. Xin chào thế giới tiếng Việt có dấ",
+      "iệt có dấu. Xin chào thế giới tiếng V",
+      "i tiếng Việt có dấu. Xin chào thế giớ",
+      "o thế giới tiếng Việt có dấu. Xin chà",
+      ". Xin chào thế giới tiếng Việt có dấu",
+      "ệt có dấu. Xin chào thế giới tiếng Vi",
+      " tiếng Việt có dấu. Xin chào thế giới",
+      " thế giới tiếng Việt có dấu. Xin chào",
+      " Xin chào thế giới tiếng Việt có dấu.",
+      "t có dấu. Xin chào thế giới tiếng Việ",
+      "tiếng Việt có dấu. Xin chào thế giới ",
+      "thế giới tiếng Việt có dấu. Xin chào ",
+      "Xin chào thế giới tiếng Việt có dấu. ",
+      " có dấu. Xin chào thế giới tiếng Việt",
+      "iếng Việt có dấu.",
+    ],
+  },
+  "emoji markdown": {
+    fixed: [
+      "# 🚀 中文标题\n\nbody\n\n## English Sub\n\n🚀🔥💡 tail",
+    ],
+    markdown: [
+      "## 🚀 中文标题\n\nbody",
+      "## English Sub\n\n🚀🔥💡 tail",
+    ],
+  },
+  "oversized section": {
+    fixed: [
+      "## Big\nyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy",
+      "yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy",
+      "yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy",
+      "yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy",
+      "yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy",
+      "yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy",
+      "yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy",
+    ],
+    markdown: [
+      "## Big\n\nyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy",
+      "yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy",
+      "yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy",
+      "yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy",
+      "yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy",
+      "yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy",
+      "yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy",
+    ],
+  },
+  "single char": {
+    fixed: [
+      "x",
+    ],
+    markdown: [
+      "x",
+    ],
+  },
+  "empty": {
+    fixed: [],
+    markdown: [],
+  },
+  "whitespace only": {
+    fixed: [],
+    markdown: [],
+  },
+};
+describe('splitters golden fixtures (BUG-001/BUG-004)', () => {
   for (const fx of FIXTURES) {
-    it(`splitFixed parity — ${fx.name}`, async () => {
-      const js = await loadSplitters(false);
-      const native = await loadSplitters(true);
-      expect(native.splitFixed(fx.text, fx.options)).toEqual(js.splitFixed(fx.text, fx.options));
+    const golden = GOLDEN[fx.name];
+    it(`golden fixture exists — ${fx.name}`, () => {
+      if (!golden) throw new Error(`missing golden for fixture "${fx.name}"`);
+      expect(Array.isArray(golden.fixed)).toBe(true);
+      expect(Array.isArray(golden.markdown)).toBe(true);
     });
 
-    it(`splitMarkdown parity — ${fx.name}`, async () => {
+    it(`splitFixed golden — ${fx.name}`, async () => {
       const js = await loadSplitters(false);
-      const native = await loadSplitters(true);
-      expect(native.splitMarkdown(fx.text, fx.options)).toEqual(js.splitMarkdown(fx.text, fx.options));
+      if (!golden) throw new Error(`missing golden for fixture "${fx.name}"`);
+      expect(js.splitFixed(fx.text, fx.options)).toEqual(golden.fixed);
+    });
+
+    it(`splitMarkdown golden — ${fx.name}`, async () => {
+      const js = await loadSplitters(false);
+      if (!golden) throw new Error(`missing golden for fixture "${fx.name}"`);
+      expect(js.splitMarkdown(fx.text, fx.options)).toEqual(golden.markdown);
     });
   }
 });

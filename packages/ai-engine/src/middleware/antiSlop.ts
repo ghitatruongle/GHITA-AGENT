@@ -3,6 +3,7 @@ type BetterSqlite3Database = InstanceType<typeof BetterSqlite3>;
 import type { ChatMiddleware, ChatStreamMiddleware } from '../utils/middleware.js';
 import * as fs from 'fs';
 import * as path from 'path';
+import { estimateTokens } from '../utils/token-counter.js';
 
 // Types
 
@@ -568,11 +569,15 @@ export function createAntiSlopStreamMiddleware(config?: AntiSlopConfig): ChatStr
         if (lastNewline === -1 && chunk.done) {
           // No newline but it's the final chunk — process buffer
           const result = filter.cleanWithCodeBlockAwareness(buffer);
+          const original = buffer;
           buffer = '';
 
           // Track savings
           if (config?.trackSavings !== false && result.charsRemoved > 0) {
-            const approxTokensSaved = Math.ceil(result.charsRemoved / 4);
+            const approxTokensSaved = Math.max(
+              0,
+              estimateTokens(original) - estimateTokens(result.cleaned),
+            );
             filter
               .getSavingsTracker()
               .record(approxTokensSaved, result.matchedPatterns, text.length);
@@ -591,7 +596,10 @@ export function createAntiSlopStreamMiddleware(config?: AntiSlopConfig): ChatStr
 
         // Track savings
         if (config?.trackSavings !== false && result.charsRemoved > 0) {
-          const approxTokensSaved = Math.ceil(result.charsRemoved / 4);
+          const approxTokensSaved = Math.max(
+            0,
+            estimateTokens(processable) - estimateTokens(result.cleaned),
+          );
           filter.getSavingsTracker().record(approxTokensSaved, result.matchedPatterns, text.length);
         }
 
@@ -628,7 +636,10 @@ export function createAntiSlopMiddleware(config?: AntiSlopConfig): ChatMiddlewar
       const result = filter.cleanWithCodeBlockAwareness(response.content);
 
       if (config?.trackSavings !== false && result.charsRemoved > 0) {
-        const approxTokensSaved = Math.ceil(result.charsRemoved / 4);
+        const approxTokensSaved = Math.max(
+          0,
+          estimateTokens(response.content) - estimateTokens(result.cleaned),
+        );
         filter
           .getSavingsTracker()
           .record(approxTokensSaved, result.matchedPatterns, response.content.length);

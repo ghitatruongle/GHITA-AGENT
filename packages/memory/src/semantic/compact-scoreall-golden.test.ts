@@ -2,7 +2,8 @@
 // inverted index) must produce IDENTICAL ImportanceScore values to the
 // current pairwise implementation on randomized fixtures.
 
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, afterEach } from 'vitest';
+import { registerNative, unregisterNative } from '@ghita/native-bridge';
 import { MemoryCompactor } from './compact';
 import type { CompactableEntry } from './types.js';
 
@@ -95,5 +96,58 @@ describe('MemoryCompactor.scoreAll — optimized parity vs pairwise oracle', () 
     const rnd = seeded(7);
     const entries = makeEntries(rnd, 1000, 60);
     expect(compact.scoreAll(entries, NOW)).toEqual(oracleScoreAll(entries, NOW));
+  });
+});
+
+/**
+ * Native-off proof: with a neutral registerNative('retrieval', {}) stub
+ * (the pattern from compact-jaccard-native.test.ts) shadowing any on-disk
+ * .node, a fresh MemoryCompactor scoreAll must still equal the pairwise
+ * oracle — i.e. the JS fallback in jsSharedCounts() produces the right
+ * numbers when the addon is missing, on machines where it IS built too.
+ * This is the gate for any future jsSharedCounts removal: it fails loudly
+ * if the fallback drifts, rather than silently passing on native machines.
+ */
+describe('MemoryCompactor.scoreAll — native-off JS fallback parity', () => {
+  const NOW = Date.now();
+
+  afterEach(() => {
+    unregisterNative('retrieval');
+  });
+
+  function freshNativeOffCompactor(): MemoryCompactor {
+    registerNative('retrieval', {} as never);
+    return new MemoryCompactor({});
+  }
+
+  it('dense small vocab under forced native-off', () => {
+    const rnd = seeded(42);
+    const entries = makeEntries(rnd, 300, 40);
+    expect(freshNativeOffCompactor().scoreAll(entries, NOW)).toEqual(
+      oracleScoreAll(entries, NOW),
+    );
+  });
+
+  it('sparse large vocab under forced native-off', () => {
+    const rnd = seeded(99);
+    const entries = makeEntries(rnd, 300, 5000);
+    expect(freshNativeOffCompactor().scoreAll(entries, NOW)).toEqual(
+      oracleScoreAll(entries, NOW),
+    );
+  });
+
+  it('mixed duplicates/empty/single under forced native-off', () => {
+    const entries: CompactableEntry[] = [
+      { id: 'a', content: 'same same same', timestamp: NOW - 1000, relevance: 0.5 },
+      { id: 'b', content: 'same same same', timestamp: NOW - 2000, relevance: 0.5 },
+      { id: 'c', content: '', timestamp: NOW - 3000, relevance: 0 },
+      { id: 'd', content: 'xyzzy plugh', timestamp: NOW - 4000, relevance: undefined },
+    ];
+    const compactor = freshNativeOffCompactor();
+    expect(compactor.scoreAll(entries, NOW)).toEqual(oracleScoreAll(entries, NOW));
+    const solo: CompactableEntry[] = [
+      { id: 'solo', content: 'one two three', timestamp: NOW },
+    ];
+    expect(compactor.scoreAll(solo, NOW)).toEqual(oracleScoreAll(solo, NOW));
   });
 });

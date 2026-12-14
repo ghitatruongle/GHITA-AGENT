@@ -25,8 +25,8 @@ function transcript(n: number, fillerRepeat = 10): ChatMessage[] {
 
 /** Transcript dài, chắc chắn vượt ngưỡng mặc định 128000 * 0.8 = 102400 token. */
 function bigTranscript(): ChatMessage[] {
-  // ~450 ký tự/lượt → ceil(450/3)+4 = 154 token/lượt × 900 = 138600 token.
-  return transcript(900, 20);
+  // ~430 ký tự/lượt → shared estimateTokens ceil(430/4)+4 ≈ 112 token/lượt × 1100 ≈ 124000 token.
+  return transcript(1100, 20);
 }
 
 /** Dựng lượt có ĐÚNG số ký tự, để tính token chắc chắn. */
@@ -95,7 +95,7 @@ describe('CompactionMonitor — 3 outcome', () => {
 
   it('no_change: đã vượt ngưỡng nhưng không rút ngắn được thì báo no_change', () => {
     // maxTokens=200, threshold=0.5 → ngưỡng 100 token, budget sliding=120 token.
-    // 3 lượt × ceil(108/3)+4 = 40 token/lượt → tổng 120 > 100 (cần nén),
+    // 3 lượt × ceil(144/4)+4 = 40 token/lượt → tổng 120 > 100 (cần nén),
     // nhưng cả 3 vẫn lọt vào budget 120 → không rút ngắn được gì.
     const cm = new ContextManager({
       maxTokens: 200,
@@ -103,8 +103,8 @@ describe('CompactionMonitor — 3 outcome', () => {
       strategy: 'sliding_window',
     });
     const monitor = new CompactionMonitor(cm);
-    const report = monitor.run([0, 1, 2].map((i) => msgOfChars(108, i)));
-    expect(cm.needsCompact([0, 1, 2].map((i) => msgOfChars(108, i)))).toBe(true);
+    const report = monitor.run([0, 1, 2].map((i) => msgOfChars(144, i)));
+    expect(cm.needsCompact([0, 1, 2].map((i) => msgOfChars(144, i)))).toBe(true);
     expect(report.outcome).toBe('no_change');
     expect(report.tokensSaved).toBe(0);
   });

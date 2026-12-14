@@ -66,7 +66,12 @@ export const DEFAULT_EXEC_RULES: ExecPolicyRule[] = [
     id: 'rm-root-recursive',
     effect: 'deny',
     binary: 'rm',
-    argPattern: /(^|\s)(-[a-zA-Z]*r[a-zA-Z]*f[a-zA-Z]*|-[a-zA-Z]*f[a-zA-Z]*r[a-zA-Z]*)(\s|$)/,
+    // Both halves must be present, but not necessarily in one token: `-rf`,
+    // `-r -f`, `--recursive --force` and `-R` (recursive alias) all match,
+    // while `-r` or `-f` alone still does not. The two lookaheads each
+    // require a recursive token and a force token somewhere in the args.
+    argPattern:
+      /^(?=.*(?:^|\s)(?:--recursive(?:=\S+)?|-(?![-])[a-zA-Z]*[rR][a-zA-Z]*)(?:\s|$))(?=.*(?:^|\s)(?:--force(?:=\S+)?|-(?![-])[a-zA-Z]*[fF][a-zA-Z]*)(?:\s|$)).*$/,
     reason: 'recursive forced rm is destructive; delete precise paths instead.',
   },
   {
@@ -229,23 +234,39 @@ const EFFECT_PRECEDENCE: Record<ExecPolicyEffect, number> = { allow: 0, ask: 1, 
 
 /**
  * Where the subcommand sequence starts in a segment's args. For `git`, global
- * options precede the subcommand: `-c <kv>` and `-C <path>` each consume the
- * following token (`git -c core.pager=… push --force` previously evaded the
- * force-push rule, whose subcommands were compared against `-c, core.pager=…`).
- * Only these two value-taking globals are skipped; `--git-dir=<x> push` and
- * combined forms (`-cfoo=bar`) remain blind spots (see residual risks).
+ * options precede the subcommand and must be skipped or the subcommand
+ * comparison misses (`git -c core.pager=… push --force` previously evaded
+ * the force-push rule, whose subcommands were compared against
+ * `-c, core.pager=…`). Skipped forms: separated `-c <kv>` / `-C <path>`
+ * (consume the next token), attached `-c<kv>` / `-C<path>`, joined
+ * `--git-dir=<x>` (and separated `--git-dir <x>`), and bare `--no-pager`.
  * Other binaries keep the historical args[0..] comparison untouched.
  */
 function subcommandStart(segment: CommandSegment): number {
   if (segment.binary !== 'git') return 0;
   const args = segment.tokens.slice(skipEnvAssignments(segment.tokens) + 1);
   let index = 0;
-  while (
-    index < args.length &&
-    (args[index] === '-c' || args[index] === '-C') &&
-    index + 1 < args.length
-  ) {
-    index += 2;
+  while (index < args.length) {
+    const token = args[index] ?? '';
+    // Value-taking globals in separated form consume the following token.
+    if (
+      (token === '-c' || token === '-C' || token === '--git-dir') &&
+      index + 1 < args.length
+    ) {
+      index += 2;
+      continue;
+    }
+    // Attached/joined value forms and bare boolean globals consume one token.
+    if (
+      (token.length > 2 && (token.startsWith('-c') || token.startsWith('-C'))) ||
+      token.startsWith('--git-dir=') ||
+      token === '--no-pager' ||
+      token.startsWith('--no-pager=')
+    ) {
+      index += 1;
+      continue;
+    }
+    break;
   }
   return index;
 }

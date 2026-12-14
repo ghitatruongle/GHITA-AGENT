@@ -50,9 +50,19 @@ macro_rules! edge_pairs {
     };
 }
 
+/// Hard ceiling on the node count `pagerank` will allocate for. `n` arrives
+/// from JS (a u32), so an adversarial/buggy caller could otherwise force
+/// multi-GB `vec![...; n]` allocations (3 arrays × 4 bytes × n) and OOM the
+/// sidecar before any edge is even looked at. 4M nodes ≈ 48 MB of rank
+/// buffers — far above any real repo graph — and past the ceiling the
+/// function degrades to an empty result (callers already treat "no ranks"
+/// as "no data", never as a crash). The napi wrapper mirrors this cap so
+/// the edge arrays are not copied for a request that will be refused.
+pub const MAX_PAGERANK_NODES: usize = 4_000_000;
+
 /// PageRank (power iteration) with dangling-mass distribution.
 pub fn pagerank(n: usize, edges: &CsrGraph, damping: f32, iterations: usize) -> Vec<f32> {
-    if n == 0 {
+    if n == 0 || n > MAX_PAGERANK_NODES {
         return Vec::new();
     }
     let mut out_weight = vec![0.0f32; n];
@@ -369,6 +379,23 @@ mod tests {
             5,
         );
         assert!(rank.is_empty());
+    }
+
+    /// Allocation ceiling regression: `n` comes from JS, so a huge n must
+    /// be refused BEFORE any vec![...; n] allocation happens (previously a
+    /// u32::MAX node count meant multi-GB rank buffers / OOM in the
+    /// sidecar). The refusal is an empty result, never a panic/abort.
+    #[test]
+    fn absurd_node_count_is_refused_without_allocation() {
+        let edges = CsrGraph {
+            from: vec![],
+            to: vec![],
+            weight: vec![],
+        };
+        let rank = pagerank(MAX_PAGERANK_NODES + 1, &edges, 0.85, 5);
+        assert!(rank.is_empty(), "over-ceiling n must be refused empty");
+        let rank_huge = pagerank(u32::MAX as usize, &edges, 0.85, 5);
+        assert!(rank_huge.is_empty(), "u32::MAX n must be refused empty");
     }
 
     #[test]

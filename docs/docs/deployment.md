@@ -27,6 +27,6 @@ Build & publish:
 ```bash
 pnpm build:desktop
 pnpm tauri build --bundles appimage deb msi
-gh release create v0.0.2-beta ./bundle/*
+gh release create v0.0.2 ./bundle/*
 ```
 

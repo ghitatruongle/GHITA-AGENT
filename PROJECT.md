@@ -64,7 +64,7 @@ strictly-scoped proxy.
 | 10  | Quality loop / LLM-as-judge           | ✅ Done |
 | 11  | Hardening audit (44 findings)         | ✅ Done |
 
-## Current focus (v0.0.2-alpha — chu kỳ mở 22/11/2026)
+## Current focus (v0.0.2 — freeze phát hành chính thức từ 0.0.2-beta)
 
 - Chu kỳ trước **v0.0.2-preview** (T1–T6: patch engine codex, sandbox Windows, sqlite-vec hybrid search, rig engine opt-in) hoàn tất 15/11/2026 — chi tiết trong [`ROADMAP.md`](./ROADMAP.md).
 - Đã vệ sinh tài liệu 22/11/2026: docs organized (`design/`, `research/`, `findings/`, `plans/0.0.2-alpha/`), xóa 74 log rác.

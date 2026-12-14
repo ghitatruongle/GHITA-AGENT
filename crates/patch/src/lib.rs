@@ -4,6 +4,7 @@
 #[cfg(feature = "addon")]
 mod napi;
 
+pub mod search_replace;
 pub mod upstream;
 
 use std::path::Path;

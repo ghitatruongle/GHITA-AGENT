@@ -1,7 +1,50 @@
-import { join } from 'node:path';
+import { join, relative, resolve, sep } from 'node:path';
 import { homedir } from 'node:os';
 import { mkdir, readFile, writeFile, readdir, rm } from 'node:fs/promises';
 import type { SkillManifest, InstalledSkill } from './types.js';
+
+/**
+ * Một segment id hợp lệ: chữ/số và `-_.` ở giữa, không bắt đầu bằng
+ * `.`/`-` và không kết thúc bằng `.`/`-` (tránh `.`, `..`, `x.` trên
+ * Windows bị chuẩn hoá thành thư mục khác). Cùng tinh thần sanitize ở
+ * hub-registry.ts (`replace(/[^a-zA-Z0-9._-]/g, '_')`) nhưng fail-closed:
+ * id xấu bị từ chối thay vì bị đổi thành tên khác. SkillManifest hiện
+ * không có schema khóa charset cho id nên giữ cả chữ hoa để không phá
+ * id hợp lệ đang dùng.
+ */
+const SAFE_ID_SEGMENT = /^[A-Za-z0-9][A-Za-z0-9._-]*[A-Za-z0-9_]$/;
+const SAFE_ID_SEGMENT_SINGLE = /^[A-Za-z0-9]$/;
+
+/**
+ * Kiểm tra id skill an toàn để dùng làm tên thư mục: đúng 1 segment
+ * (id skill không có dạng scoped), theo SAFE_ID_SEGMENT. Chặn tuyệt đối
+ * `../`, `a/b`, dấu tách đường dẫn `\`, ký tự điều khiển và id rỗng.
+ */
+function isSafeSkillId(id: string): boolean {
+  return (
+    typeof id === 'string' &&
+    id.length >= 1 &&
+    id.length <= 128 &&
+    (SAFE_ID_SEGMENT_SINGLE.test(id) || SAFE_ID_SEGMENT.test(id)) &&
+    !id.includes('..')
+  );
+}
+
+/**
+ * Nối `baseDir` với các segment đã-validate và khẳng định kết quả nằm
+ * nghiêm ngặt bên trong `baseDir` (không phải chính baseDir, không thoát
+ * ra ngoài bằng `..`/đường dẫn tuyệt đối). Ném lỗi nếu vi phạm — gọi tại
+ * điểm nối đường dẫn trước mọi mkdir/rm/ghi file.
+ */
+function resolveInside(baseDir: string, ...segments: string[]): string {
+  const base = resolve(baseDir);
+  const target = resolve(base, ...segments);
+  const rel = relative(base, target);
+  if (rel === '' || rel === '..' || rel.startsWith(`..${sep}`)) {
+    throw new Error(`Path escapes install directory: ${segments.join('/')}`);
+  }
+  return target;
+}
 
 export class SkillInstaller {
   private readonly installDir: string;
@@ -11,7 +54,10 @@ export class SkillInstaller {
   }
 
   async install(manifest: SkillManifest): Promise<InstalledSkill> {
-    const skillDir = join(this.installDir, manifest.id);
+    if (!isSafeSkillId(manifest.id)) {
+      throw new Error(`Invalid skill id: ${manifest.id}`);
+    }
+    const skillDir = resolveInside(this.installDir, manifest.id);
     await mkdir(skillDir, { recursive: true });
 
     const installed: InstalledSkill = {
@@ -21,13 +67,18 @@ export class SkillInstaller {
       localPath: skillDir,
     };
 
-    await writeFile(join(skillDir, 'manifest.json'), JSON.stringify(installed, null, 2), 'utf8');
+    await writeFile(
+      resolveInside(skillDir, 'manifest.json'),
+      JSON.stringify(installed, null, 2),
+      'utf8',
+    );
     return installed;
   }
 
   async uninstall(id: string): Promise<boolean> {
-    const skillDir = join(this.installDir, id);
+    if (!isSafeSkillId(id)) return false;
     try {
+      const skillDir = resolveInside(this.installDir, id);
       await rm(skillDir, { recursive: true, force: true });
       return true;
     } catch {
@@ -59,8 +110,9 @@ export class SkillInstaller {
   }
 
   async isInstalled(id: string): Promise<boolean> {
+    if (!isSafeSkillId(id)) return false;
     try {
-      const manifestPath = join(this.installDir, id, 'manifest.json');
+      const manifestPath = resolveInside(this.installDir, id, 'manifest.json');
       await readFile(manifestPath, 'utf8');
       return true;
     } catch {
@@ -69,8 +121,9 @@ export class SkillInstaller {
   }
 
   async getInstalled(id: string): Promise<InstalledSkill | null> {
+    if (!isSafeSkillId(id)) return null;
     try {
-      const manifestPath = join(this.installDir, id, 'manifest.json');
+      const manifestPath = resolveInside(this.installDir, id, 'manifest.json');
       const content = await readFile(manifestPath, 'utf8');
       return JSON.parse(content) as InstalledSkill;
     } catch {
@@ -79,10 +132,11 @@ export class SkillInstaller {
   }
 
   async setEnabled(id: string, enabled: boolean): Promise<boolean> {
+    if (!isSafeSkillId(id)) return false;
     const skill = await this.getInstalled(id);
     if (!skill) return false;
     skill.enabled = enabled;
-    const manifestPath = join(this.installDir, id, 'manifest.json');
+    const manifestPath = resolveInside(this.installDir, id, 'manifest.json');
     await writeFile(manifestPath, JSON.stringify(skill, null, 2), 'utf8');
     return true;
   }

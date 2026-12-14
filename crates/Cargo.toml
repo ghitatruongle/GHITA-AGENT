@@ -3,7 +3,7 @@ resolver = "2"
 members = ["secscan", "retrieval", "codegraph", "sandbox", "tokenizer", "docloader", "store", "patch", "engine", "pty", "orchestration", "routing"]
 
 [workspace.package]
-version = "0.0.2-beta"
+version = "0.0.2"
 edition = "2021"
 license = "MIT"
 

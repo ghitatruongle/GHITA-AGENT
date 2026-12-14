@@ -1,6 +1,7 @@
-// Text loaders for md/json/csv/txt + docx (native Rust unzip+parse via the
-// docloader addon when built, JS latin1/regex fallback otherwise) + optional
-// pdf via injectable reader.
+// Text loaders for md/json/csv/txt + html (native Rust decode/strip via the
+// docloader addon when built, JS utf8 fallback otherwise) + docx (native Rust
+// unzip+parse via the docloader addon when built, JS latin1/regex fallback
+// otherwise) + optional pdf via injectable reader.
 
 import { readFileSync, readdirSync, statSync } from 'node:fs';
 import { extname, join, relative } from 'node:path';
@@ -8,9 +9,54 @@ import { createHash } from 'node:crypto';
 import { loadNative } from '@ghita/native-bridge';
 import type { IngestDocument, LoadResult, SourceType } from './types.js';
 
-// Probe once at module load; `extractDocxJs` exists only in addon builds
-// built with the `docx` feature.
-const docloaderAddon = loadNative<{ extractDocxJs?: (data: Buffer) => string; extractPdfJs?: (data: Buffer) => string }>('docloader', {});
+/** Shape returned by the native `loadDocumentJs` (crates/docloader/src/napi.rs). */
+interface DocloaderNativeResult {
+  content: string;
+  mimeType: string;
+  sizeBytes: number;
+  source: string;
+}
+
+// Probe once at module load; `extractDocxJs`/`extractPdfJs` exist only in
+// addon builds built with the `docx`/`pdf` features.
+const docloaderAddon = loadNative<{
+  extractDocxJs?: (data: Buffer) => string;
+  extractPdfJs?: (data: Buffer) => string;
+  loadDocumentJs?: (path: string, data: Buffer) => DocloaderNativeResult;
+  detectMimeTypeJs?: (path: string) => string;
+  extractTextJs?: (data: Buffer, mime: string) => string;
+}>('docloader', {});
+
+/**
+ * MIME types the native text path may handle: plain text/markdown/json/csv
+ * decode exactly like the JS `utf8` fallback (lossy UTF-8 in both), while
+ * `text/html` additionally strips tags. Everything else (code, docx, pdf,
+ * unknown/binary) stays on its existing TS path.
+ */
+const NATIVE_TEXT_MIMES = new Set(['text/plain', 'text/markdown', 'application/json', 'text/csv', 'text/html']);
+
+/** Read a text-like file via the native addon; `undefined` means "use the TS fallback". */
+function loadTextNative(path: string, buffer: Buffer): string | undefined {
+  if (!docloaderAddon.native) return undefined;
+  const impl = docloaderAddon.impl;
+  try {
+    if (typeof impl.loadDocumentJs === 'function' && typeof impl.detectMimeTypeJs === 'function') {
+      const mime = impl.detectMimeTypeJs(path);
+      if (!NATIVE_TEXT_MIMES.has(mime)) return undefined;
+      const native = impl.loadDocumentJs(path, buffer);
+      return typeof native?.content === 'string' ? native.content : undefined;
+    }
+    if (typeof impl.detectMimeTypeJs === 'function' && typeof impl.extractTextJs === 'function') {
+      const mime = impl.detectMimeTypeJs(path);
+      if (!NATIVE_TEXT_MIMES.has(mime)) return undefined;
+      const text = impl.extractTextJs(buffer, mime);
+      return typeof text === 'string' ? text : undefined;
+    }
+  } catch {
+    return undefined;
+  }
+  return undefined;
+}
 
 export function contentHash(content: string): string {
   return createHash('sha256').update(content).digest('hex').slice(0, 32);
@@ -20,6 +66,8 @@ const EXT_TO_SOURCE: Record<string, SourceType> = {
   '.md': 'markdown',
   '.markdown': 'markdown',
   '.txt': 'text',
+  '.html': 'text',
+  '.htm': 'text',
   '.json': 'json',
   '.csv': 'csv',
   '.pdf': 'pdf',
@@ -106,7 +154,11 @@ export async function loadDocument(
       }
       break;
     default:
-      content = buffer.toString('utf-8');
+      // Native-first for text-like mimes (text/markdown/json/csv decode like
+      // utf8; text/html strips tags). The JS utf8 read stays as the fallback
+      // for every other source (code/unknown/binary) and when the addon
+      // is missing, partial, or throws at the boundary.
+      content = loadTextNative(path, buffer) ?? buffer.toString('utf-8');
   }
   content = content.trim();
   if (!content) return { skipped: `empty file: ${path}` };

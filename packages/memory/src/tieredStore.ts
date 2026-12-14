@@ -1,4 +1,5 @@
 import type { MemoryEntry, MemorySearchResult } from '@ghita/shared';
+import { createRequire } from 'node:module';
 import { RustMemoryAddon } from './semantic/rustAddon.js';
 import {
   reinforceMetadata,
@@ -28,8 +29,17 @@ type DatabaseLike = {
 };
 
 declare const require: ((id: string) => unknown) | undefined;
-const runtimeRequire: ((id: string) => unknown) | null =
-  typeof require !== 'undefined' ? require : null;
+// ESM-safe require (same pattern as semantic/rustAddon.ts): `typeof require`
+// is undefined inside ESM modules, so the previous ternary silently left
+// runtimeRequire null, disabling the real SQLite tier and forcing the
+// in-memory mock fallback on every ESM load. Build require from the module
+// URL; fall back to a real `require` only in CJS builds.
+let runtimeRequire: ((id: string) => unknown) | null = null;
+try {
+  runtimeRequire = createRequire(import.meta.url);
+} catch {
+  runtimeRequire = typeof require !== 'undefined' ? require : null;
+}
 
 // Helper functions for mock embeddings
 

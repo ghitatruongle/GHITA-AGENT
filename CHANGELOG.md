@@ -5,6 +5,47 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.0.2] - 2026-12-13
+
+> Chủ đề: **Đóng băng bản thử nghiệm v0.0.2-beta thành bản 0.0.2 chính thức** — siết chặt an toàn đường ghi và chạy lệnh, ghép nối điện thoại được niêm phong chuẩn mới, và chuyển nhiều tính năng nặng sang mã Rust biên dịch sẵn.
+
+### Bảo mật đường ghi và chạy lệnh
+
+- Bản vá (patch) giờ bị chặn không cho ghi ra ngoài thư mục dự án: đường dẫn thoát lên trên thư mục gốc hay trỏ qua liên kết tượng trưng (symlink) ra ngoài đều bị từ chối trước khi chạm vào đĩa.
+- Lệnh chạy trong hộp cát (sandbox) an toàn hơn: khi lệnh cần phê duyệt nhưng khả năng ngăn chặn gốc của hệ điều hành không sẵn sàng, lệnh bị từ chối thẳng thay vì chạy không bảo vệ.
+
+### Ghép nối điện thoại với desktop
+
+- Mã ghép nối điện thoại với desktop chuyển sang cách niêm phong phiên bản 2 (PBKDF2-HMAC-SHA256 + AES-256-GCM); bản điện thoại vẫn mở được niêm phong cũ nhưng cảnh báo nên cập nhật ứng dụng desktop.
+
+### AI engine và đọc web
+
+- Công cụ đọc web kiểm tra lại địa chỉ ở từng bước chuyển hướng (tối đa 5 lần): tên miền trỏ vào mạng nội bộ, vòng lặp trên máy hay địa chỉ metadata trên mây đều bị chặn.
+- Mỗi yêu cầu tới nhà cung cấp AI có thời chờ mặc định 60 giây nếu không khai báo riêng, để một kết nối treo không giữ phiên làm việc vô hạn.
+- Kết quả trò chuyện được đệm theo đúng nhà cung cấp và mô hình đã trả lời; kết quả đã đệm chỉ được dùng lại khi khớp đúng cặp đó, tránh nhầm câu trả lời giữa các mô hình.
+
+### Native Rust và đóng gói
+
+- Bộ cài đặt desktop giờ đóng gói kèm các mô-đun Rust biên dịch sẵn, và quy trình phát hành tự kiểm tra chúng (có mặt, đối chiếu băm, nạp được) trước khi tạo bản ký.
+- Nhiều tính năng nặng (terminal, áp dụng bản vá, hộp cát...) ưu tiên chạy bằng mã Rust biên dịch sẵn; khi thiếu mô-đun, ứng dụng tự chuyển sang bản JavaScript dự phòng thay vì báo lỗi.
+- Thêm hai mô-đun Rust mới: chọn nhà cung cấp/mô hình theo nhiệm vụ (routing) và lõi điều phối phiên làm việc (orchestration).
+- Cổng phát hành tự động nay quét thêm lỗ hổng trong thư viện Rust (RustSec) và kiểm tra giấy phép/phụ thuộc bị cấm (cargo-deny) trước khi đóng gói.
+
+### Kiểm tra tự động sau mốc beta
+
+- Mười vòng sửa lỗi liên tiếp trên hệ thống kiểm tra tự động sau mốc beta: khóa cài đặt, hooks, cổng bảo mật, quy trình phát hành và kiểm tra phiên bản đều được rà soát.
+
+### Phát hành 0.0.2
+
+- Bản thử nghiệm v0.0.2-beta là mốc đóng băng cho bản 0.0.2 chính thức: thẻ beta nằm ở commit sửa kiểm tra tự động cuối cùng (7e66ace5).
+- Đang bump phiên bản 0.0.2-beta lên 0.0.2 trên toàn bộ workspace (gói gốc, desktop, mobile, tiện ích VS Code, Rust, snap) — phần này đang nằm trong working tree, chưa commit.
+- Sửa các cổng đo hiệu năng tự động: bài đo CPU nay dựng đủ năm gói phụ thuộc còn thiếu, bài đo RAM chạy với cờ thu gom rác rõ ràng và mốc RAM tham chiếu được đo lại.
+- Quy trình phát hành đang được sửa để luôn đính kèm file APK Android vào bản release: khi chưa cấu hình khóa ký thật, file được ký bằng khóa debug, đổi tên gắn nhãn -debug-signed và kèm cảnh báo chỉ dùng để thử.
+
+### Dọn dẹp
+
+- Dọn dẹp lớn: bỏ các tài liệu thiết kế và quyết định kiến trúc cũ trong docs/, và chuyển toàn bộ bản dịch của desktop (6 ngôn ngữ) về gói dịch dùng chung thay vì giữ bản sao riêng trong ứng dụng.
+
 ## [Unreleased] — v0.0.2-alpha (2026-11-24)
 
 > Chủ đề: **Hấp thụ kiến trúc từ 6 dự án ít sao nhất** (`refer_project/`) vào các thành phần sẵn có.

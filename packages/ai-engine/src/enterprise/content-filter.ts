@@ -125,6 +125,15 @@ function analyzeToxicity(text: string): { score: number; categories: ContentCate
   return { score: maxScore, categories };
 }
 
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+/** A keyword usable for matching: non-empty and not whitespace-only. */
+function isUsableKeyword(keyword: string): boolean {
+  return keyword.trim().length > 0;
+}
+
 // --- Content Filter ---
 
 export class ContentFilter {
@@ -137,7 +146,9 @@ export class ContentFilter {
     }
     if (options?.bannedKeywords) {
       for (const kw of options.bannedKeywords) {
-        this.bannedKeywords.add(kw.toLowerCase());
+        // Skip ''/whitespace-only — RegExp('') matches every position and
+        // would spray '*' across the whole string in applyMasking.
+        if (isUsableKeyword(kw)) this.bannedKeywords.add(kw.toLowerCase());
       }
     }
   }
@@ -159,7 +170,9 @@ export class ContentFilter {
   /** Add banned keywords */
   addBannedKeywords(keywords: string[]): void {
     for (const kw of keywords) {
-      this.bannedKeywords.add(kw.toLowerCase());
+      // Skip ''/whitespace-only — RegExp('') matches every position and
+      // would spray '*' across the whole string in applyMasking.
+      if (isUsableKeyword(kw)) this.bannedKeywords.add(kw.toLowerCase());
     }
   }
 
@@ -214,6 +227,10 @@ export class ContentFilter {
       if (rule.keywords) {
         const lowerContent = content.toLowerCase();
         for (const keyword of rule.keywords) {
+          // '' (or whitespace-only) matches every string via includes() —
+          // that would flag all content with confidence 1.0. Skip it here
+          // too, mirroring the constructor/addBannedKeywords guards.
+          if (!isUsableKeyword(keyword)) continue;
           if (lowerContent.includes(keyword.toLowerCase())) {
             matchedRules.push({
               ruleId: rule.ruleId,
@@ -301,7 +318,7 @@ export class ContentFilter {
 
     // Mask banned keywords
     for (const keyword of this.bannedKeywords) {
-      const regex = new RegExp(keyword, 'gi');
+      const regex = new RegExp(escapeRegExp(keyword), 'gi');
       masked = masked.replace(regex, '*'.repeat(keyword.length));
     }
 

@@ -40,11 +40,20 @@ export function napiSuffixFromTriple(triple) {
   const parts = triple.split('-');
   const arch = ARCH[parts[0]] ?? parts[0];
   const os = parts[2];
-  const abi = triple.endsWith('-msvc') ? 'msvc' : triple.endsWith('-gnu') ? 'gnu' : null;
+  const abi = triple.endsWith('-msvc')
+    ? 'msvc'
+    : triple.endsWith('-gnu')
+      ? 'gnu'
+      : triple.endsWith('-musl')
+        ? 'musl'
+        : null;
 
   if (os === 'windows') return abi ? `win32-${arch}-${abi}` : null;
   if (os === 'darwin') return `darwin-${arch}`;
-  if (os === 'linux') return `linux-${arch}-${abi ?? 'gnu'}`;
+  // Linux ABI must come from the triple itself: a musl build labelled
+  // `-gnu` would silently ship a file the glibc loader rejects. Unknown
+  // ABI (null) is an explicit miss — never default to gnu (G0-a).
+  if (os === 'linux') return abi ? `linux-${arch}-${abi}` : null;
   return null;
 }
 
@@ -93,6 +102,8 @@ export function currentNapiSuffix(root) {
   const arch = ARCH[process.arch] ?? process.arch;
   if (process.platform === 'win32') return `win32-${arch}-msvc`;
   if (process.platform === 'darwin') return `darwin-${arch}`;
-  if (process.platform === 'linux') return `linux-${arch}-gnu`;
+  // No gnu guess on Linux (G0-a): without rustc or a built artifact we
+  // cannot know glibc-vs-musl — return null and let callers fail loudly.
+  if (process.platform === 'linux') return null;
   return null;
 }

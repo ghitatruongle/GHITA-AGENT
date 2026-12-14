@@ -179,6 +179,127 @@ pub fn split_code(text: &str, max_chunk_size: usize) -> Vec<Chunk> {
     chunks
 }
 
+/// UTF-16 code-unit length of a string — JS `String.length` semantics
+/// (mirrors the `units` accounting in `split_fixed`).
+fn utf16_len(s: &str) -> usize {
+    s.chars().map(utf16_width).sum()
+}
+
+/// Split text recursively — paragraphs packed into `chunk_size` windows —
+/// mirroring the JS reference `splitRecursive`
+/// (`packages/ingest/src/splitters.ts`):
+///
+/// - paragraphs are `text.split(/\n{2,}/)` pieces, each `.trim()`-ed and
+///   dropped when empty (JS whitespace, see `js_trim`);
+/// - a paragraph joins the buffer iff `${buffer}\n\n${paragraph}.length <=
+///   chunk_size` in UTF-16 code units (JS `String.length`), so the check
+///   always charges a `\n\n` separator even into an empty buffer;
+/// - otherwise the buffer flushes as one chunk and the paragraph becomes
+///   the new buffer — an oversized paragraph (`> chunk_size`) goes through
+///   `splitFixed(paragraph, options)` (with the caller's `overlap`, clamped
+///   to `chunk_size / 2` by `split_fixed`) whose pieces are rejoined with
+///   `\n\n` into a SINGLE buffer chunk, so the oversized part stays one
+///   chunk rather than spilling into several;
+/// - the trailing buffer flushes at the end; every pushed chunk is filtered
+///   on `trim().length > 0` (JS whitespace).
+///
+/// `chunk_size == 0` yields no chunks (JS `chunkSize <= 0`). Returned chunks
+/// carry sequential ids and zero offsets, like `split_markdown`: the
+/// paragraph trim/repack discards source positions.
+pub fn split_recursive(text: &str, chunk_size: usize, overlap: usize) -> Vec<Chunk> {
+    if chunk_size == 0 {
+        return Vec::new();
+    }
+    let mut parts: Vec<String> = Vec::new();
+    let mut buffer = String::new();
+    let mut buffer_units = 0usize;
+    for paragraph in split_js_paragraphs(text) {
+        let paragraph_units = utf16_len(&paragraph);
+        // JS: `${buffer}\n\n${paragraph}`.length — the separator is charged
+        // unconditionally, even when the buffer is empty.
+        if buffer_units + 2 + paragraph_units <= chunk_size {
+            if buffer.is_empty() {
+                buffer = paragraph;
+            } else {
+                buffer.push_str("\n\n");
+                buffer.push_str(&paragraph);
+            }
+            buffer_units = utf16_len(&buffer);
+        } else {
+            if !buffer.is_empty() {
+                parts.push(buffer);
+            }
+            if paragraph_units > chunk_size {
+                // JS: splitFixed(paragraph, options).join('\n\n') — the
+                // fixed windows (overlap included) collapse back into ONE
+                // buffer chunk. `split_fixed` already filters nothing, and
+                // its pieces join verbatim; the non-empty filter below
+                // mirrors JS operating on the joined string.
+                let pieces = fixed_split(&paragraph, chunk_size, overlap);
+                buffer = pieces.join("\n\n");
+            } else {
+                buffer = paragraph;
+            }
+            buffer_units = utf16_len(&buffer);
+        }
+    }
+    if !buffer.is_empty() {
+        parts.push(buffer);
+    }
+    parts.retain(|p| !js_trim(p).is_empty());
+    parts
+        .into_iter()
+        .enumerate()
+        .map(|(i, text)| Chunk {
+            id: i as u32,
+            text,
+            start_offset: 0,
+            end_offset: 0,
+        })
+        .collect()
+}
+
+/// JS `String.prototype.trim()` — strips leading/trailing ECMAScript
+/// WhiteSpace + LineTerminator chars. Rust `char::is_whitespace` covers the
+/// same set plus a few extras (e.g. U+0085 NEL, U+200E/U+200F marks); the
+/// divergence is accepted elsewhere in this file (`split_markdown`'s
+/// `body_str` trim uses `str::trim` the same way).
+fn js_trim(s: &str) -> &str {
+    s.trim_matches(|c: char| c.is_whitespace())
+}
+
+/// JS `text.split(/\n{2,}/).map(p => p.trim()).filter(Boolean)`: split on
+/// runs of ≥2 `\n`, trim each piece, drop empties. A lone `\n` stays inside
+/// its paragraph. (The regex counts only `\n`; `\r` is just trimmed
+/// whitespace, exactly as in JS.)
+fn split_js_paragraphs(text: &str) -> Vec<String> {
+    let mut paragraphs = Vec::new();
+    let mut start = 0usize;
+    let mut run = 0usize; // consecutive '\n' ending at the current index
+    for (i, c) in text.char_indices() {
+        if c == '\n' {
+            run += 1;
+            if run == 2 && i >= 2 {
+                // First separator of a run of ≥2: close the piece before
+                // the run. The remaining '\n's of the run are swallowed by
+                // the `run < 2` guard below (start already past them).
+                let piece = js_trim(&text[start..i - 1]);
+                if !piece.is_empty() {
+                    paragraphs.push(piece.to_string());
+                }
+                start = i + 1;
+            }
+        } else {
+            run = 0;
+        }
+    }
+    let tail = js_trim(&text[start..]);
+    if !tail.is_empty() {
+        paragraphs.push(tail.to_string());
+    }
+    paragraphs
+}
+
 /// Split text into fixed-size windows with overlap, mirroring the JS reference:
 /// sizes are UTF-16 code units (JS `String.length`), `overlap` is clamped to
 /// `chunk_size / 2`, and boundaries never split a UTF-8 char / surrogate pair.
@@ -309,6 +430,116 @@ mod tests {
         assert!(split_markdown("", 100, 100).is_empty());
         assert!(split_code("", 100).is_empty());
         assert!(split_fixed("", 100, 0).is_empty());
+        assert!(split_recursive("", 100, 0).is_empty());
+    }
+
+    // ── split_recursive: JS parity with `splitRecursive` in
+    //    packages/ingest/src/splitters.ts (paragraphs → fixed fallback) ──
+
+    fn texts(chunks: &[Chunk]) -> Vec<&str> {
+        chunks.iter().map(|c| c.text.as_str()).collect()
+    }
+
+    #[test]
+    fn recursive_packs_paragraphs_into_one_chunk() {
+        // buffer + '\n\n' + next fits within chunk_size → single chunk,
+        // paragraphs rejoined with '\n\n'.
+        let chunks = split_recursive("para one\n\npara two\n\npara three", 1200, 100);
+        assert_eq!(texts(&chunks), vec!["para one\n\npara two\n\npara three"]);
+        assert_eq!(chunks[0].id, 0);
+    }
+
+    #[test]
+    fn recursive_flushes_buffer_when_next_paragraph_overflows() {
+        // 'aaaa' (4) doesn't fit after 'bbbb' (4 + 2 sep + 4 = 10 > 8) —
+        // JS flushes the buffer and starts a new one with 'aaaa'.
+        let chunks = split_recursive("bbbb\n\naaaa", 8, 0);
+        assert_eq!(texts(&chunks), vec!["bbbb", "aaaa"]);
+        assert_eq!(chunks[1].id, 1);
+    }
+
+    #[test]
+    fn recursive_oversized_paragraph_rejoins_fixed_pieces_into_one_chunk() {
+        // JS: paragraph.length > chunkSize → splitFixed(...).join('\n\n') as
+        // ONE buffer — 30 x's at chunk 10/overlap 0 → 3 fixed pieces rejoined
+        // into a single 32-unit chunk (NOT 3 separate chunks).
+        let text = "x".repeat(30);
+        let chunks = split_recursive(&text, 10, 0);
+        assert_eq!(
+            texts(&chunks),
+            vec!["xxxxxxxxxx\n\nxxxxxxxxxx\n\nxxxxxxxxxx"]
+        );
+    }
+
+    #[test]
+    fn recursive_oversized_paragraph_uses_overlap_windows() {
+        // splitFixed('x'*25, chunk 10, overlap 2) → windows step 8:
+        // [0..10]=10x, [8..18]=10x, [16..25]=9x → rejoined with '\n\n'.
+        let text = "x".repeat(25);
+        let chunks = split_recursive(&text, 10, 2);
+        assert_eq!(
+            texts(&chunks),
+            vec!["xxxxxxxxxx\n\nxxxxxxxxxx\n\nxxxxxxxxx"]
+        );
+    }
+
+    #[test]
+    fn recursive_buffer_flushes_before_oversized_paragraph() {
+        // 'short' flushes first; the oversized paragraph becomes the buffer
+        // (split_fixed pieces joined), then 'tail' cannot join it
+        // (32 + 2 + 4 > 10) so it flushes as its own chunk.
+        let text = format!("short\n\n{}\n\ntail", "x".repeat(30));
+        let chunks = split_recursive(&text, 10, 0);
+        assert_eq!(
+            texts(&chunks),
+            vec!["short", "xxxxxxxxxx\n\nxxxxxxxxxx\n\nxxxxxxxxxx", "tail"]
+        );
+    }
+
+    #[test]
+    fn recursive_splits_on_blank_line_runs_and_trims_paragraphs() {
+        // /\n{2,}/: runs of 3-4 newlines are one separator; each paragraph
+        // is trimmed; a single '\n' stays inside its paragraph.
+        let text = "  first para  \n\n\nsecond\nline\n\n\n\nthird  ";
+        let chunks = split_recursive(text, 1200, 100);
+        assert_eq!(texts(&chunks), vec!["first para\n\nsecond\nline\n\nthird"]);
+    }
+
+    #[test]
+    fn recursive_whitespace_only_input_returns_empty() {
+        assert!(split_recursive("   \n\n\t \n\n  ", 1200, 100).is_empty());
+        assert!(split_recursive("\n\n\n", 1200, 100).is_empty());
+    }
+
+    #[test]
+    fn recursive_zero_chunk_size_returns_empty() {
+        // JS: chunkSize <= 0 → []
+        assert!(split_recursive("hello\n\nworld", 0, 100).is_empty());
+    }
+
+    #[test]
+    fn recursive_single_newline_stays_in_paragraph() {
+        let chunks = split_recursive("line one\nline two", 1200, 100);
+        assert_eq!(texts(&chunks), vec!["line one\nline two"]);
+    }
+
+    #[test]
+    fn recursive_length_is_utf16_like_js() {
+        // '🚀' is 2 UTF-16 units: buffer '' + '\n\n' + '🚀🚀' = 2+4 = 6 units
+        // fits chunk 6; the second '🚀🚀' would need 6 + 2 + 4 = 12 > 6 → flush.
+        // (Byte length is 8 per emoji, so byte-counting would differ.)
+        let chunks = split_recursive("🚀🚀\n\n🚀🚀", 6, 0);
+        assert_eq!(texts(&chunks), vec!["🚀🚀", "🚀🚀"]);
+    }
+
+    #[test]
+    fn recursive_empty_buffer_check_charges_separator_like_js() {
+        // JS checks '\n\n' + paragraph even with an EMPTY buffer:
+        // 'aaaa' at chunk 5 → 0 + 2 + 4 = 6 > 5, so it takes the else
+        // branch — but paragraph.length (4) is NOT > chunkSize (5), so the
+        // buffer becomes the paragraph verbatim (one chunk, no fixed split).
+        let chunks = split_recursive("aaaa", 5, 0);
+        assert_eq!(texts(&chunks), vec!["aaaa"]);
     }
 
     #[test]

@@ -1,4 +1,5 @@
 import type { ChatMessage } from '../types.js';
+import { estimateTokens } from '../utils/token-counter.js';
 
 // Types
 
@@ -342,7 +343,7 @@ export class TrajectoryCompressor {
   }
 
   private estimateTokensSingle(message: ChatMessage): number {
-    return Math.ceil(message.content.length / 3) + 4;
+    return estimateTokens(message.content) + 4;
   }
 
   private estimateTokensTotal(messages: ChatMessage[]): number {

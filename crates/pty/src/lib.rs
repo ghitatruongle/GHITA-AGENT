@@ -289,6 +289,71 @@ impl PtyManager {
         let generations = self.generations.clone();
         let sessions = self.sessions.clone();
         let child_for_reader = child_arc.clone();
+        let child_for_waiter = child_arc.clone();
+        let waiter_sessions = self.sessions.clone();
+        let waiter_generations = self.generations.clone();
+
+        // Child-exit waiter (the ConPTY EOF fix): on Windows the reader's
+        // blocking read() does NOT return EOF when a short-lived command
+        // (`cmd /c echo`) exits on its own — the pseudoconsole (and with it
+        // the output pipe) stays alive as long as ANY owner holds the
+        // master, and `PtySession` holds it until the session is removed.
+        // The reader therefore never reaches its flush/cleanup/on_exit path
+        // for naturally-exited commands (probe-verified: child dead within
+        // ms, session still listed, onExit never fired). This waiter polls
+        // try_wait(); when the child ends it removes THIS generation's
+        // session entry, dropping the stored master/writer so the last
+        // pseudoconsole owner disappears, the output pipe closes, and the
+        // reader unblocks with EOF — flushing any tail bytes before it
+        // emits the single on_exit. Polling try_wait (not wait) keeps the
+        // exit code readable exactly once by the reader's wait() below.
+        {
+            let waiter_id = id.to_string();
+            let waiter_gen = current_gen;
+            let _ = std::thread::Builder::new()
+                .name(format!("pty-waiter-{id}"))
+                .spawn(move || {
+                    loop {
+                        let exited = match child_for_waiter.lock() {
+                            Ok(mut child) => match child.try_wait() {
+                                Ok(Some(_status)) => true,
+                                Ok(None) => false,
+                                // try_wait erroring repeatedly: the child
+                                // handle is unusable — treat any persistent
+                                // error as "gone" so we don't spin forever.
+                                Err(_) => false,
+                            },
+                            // Lock poisoned: nobody will reap this child
+                            // through the normal path; stop polling.
+                            Err(_) => return,
+                        };
+                        if exited {
+                            // Drop THIS generation's session entry so the
+                            // stored master/writer go away and the reader
+                            // unblocks with EOF. Deliberately do NOT touch
+                            // the generations entry: the reader's EOF path
+                            // checks is_current_gen() to decide whether the
+                            // trailing buffered bytes may still flush — if
+                            // the waiter removed the generation first, the
+                            // tail (often the whole command output) would be
+                            // swallowed. Leaving the generation in place lets
+                            // the reader flush, emit on_exit, and remove the
+                            // generation itself (its post-loop cleanup).
+                            // The ghost/respawn cases stay safe: a respawn
+                            // bumps this id's generation, so this waiter is
+                            // then inert via the remove_if generation guard.
+                            let _ = waiter_sessions.remove_if(&waiter_id, |_, s| {
+                                s.lock()
+                                    .map(|s| s.generation == waiter_gen)
+                                    .unwrap_or(false)
+                            });
+                            let _ = &waiter_generations;
+                            return;
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(25));
+                    }
+                });
+        }
 
         // Spawn background reader thread
         let session_id = id.to_string();
@@ -559,27 +624,25 @@ fn drain_reader(reader: &mut Box<dyn Read + Send>, env: &mut drain::Env) {
         let wd_session_id = session_id.clone();
         std::thread::Builder::new()
             .name(format!("pty-idle-watchdog-{session_id}"))
-            .spawn(move || {
-                loop {
-                    if reader_done.load(std::sync::atomic::Ordering::Relaxed) {
-                        break;
+            .spawn(move || loop {
+                if reader_done.load(std::sync::atomic::Ordering::Relaxed) {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_secs(1));
+                if reader_done.load(std::sync::atomic::Ordering::Relaxed) {
+                    break;
+                }
+                let last = last_activity_ms.load(std::sync::atomic::Ordering::Relaxed);
+                let idle_ms = idle_for_ms(last, now_ms());
+                if is_idle_expired(last, now_ms(), idle_limit_ms) {
+                    eprintln!(
+                        "[pty] session {wd_session_id} idle for {}s — watchdog killing hung shell",
+                        idle_ms / 1000
+                    );
+                    if let Ok(mut child) = child_for_wd.lock() {
+                        let _ = child.kill();
                     }
-                    std::thread::sleep(std::time::Duration::from_secs(1));
-                    if reader_done.load(std::sync::atomic::Ordering::Relaxed) {
-                        break;
-                    }
-                    let last = last_activity_ms.load(std::sync::atomic::Ordering::Relaxed);
-                    let idle_ms = idle_for_ms(last, now_ms());
-                    if is_idle_expired(last, now_ms(), idle_limit_ms) {
-                        eprintln!(
-                            "[pty] session {wd_session_id} idle for {}s — watchdog killing hung shell",
-                            idle_ms / 1000
-                        );
-                        if let Ok(mut child) = child_for_wd.lock() {
-                            let _ = child.kill();
-                        }
-                        break;
-                    }
+                    break;
                 }
             })
             .ok();
@@ -711,9 +774,20 @@ fn drain_reader(reader: &mut Box<dyn Read + Send>, env: &mut drain::Env) {
     };
     let status = PtyExitStatus::from_code(code);
 
-    // Only emit terminal-exit if we were the current generation when the
-    // reader finished (captured before the cleanup above).
-    if was_current {
+    // Emit terminal-exit when this reader was the current generation OR the
+    // session was explicitly killed: kill_session removes the generation
+    // entry before killing the child, which used to silence this reader
+    // forever (`was_current == false` after a kill → the JS promise waiting
+    // on onExit hung until the caller's grace timer). A superseded ghost
+    // reader (same id respawned) must stay silent, so the generation check
+    // still gates respawns via the map cleanup above; post-kill silence is
+    // only correct when a NEWER generation owns the id. We capture "killed"
+    // cheaply: generations entry gone AND no live session for the id —
+    // exactly the state kill_session leaves behind.
+    let killed = !was_current
+        && generations.get(&session_id).is_none()
+        && sessions.get(&session_id).is_none();
+    if was_current || killed {
         sink.on_exit(&session_id, status);
     }
 }
@@ -843,7 +917,11 @@ pub fn is_safe_env_key(key: &str) -> bool {
 fn shell_environment() -> Vec<(String, String)> {
     SHELL_ENV_ALLOWLIST
         .iter()
-        .filter_map(|key| std::env::var(key).ok().map(|value| ((*key).to_string(), value)))
+        .filter_map(|key| {
+            std::env::var(key)
+                .ok()
+                .map(|value| ((*key).to_string(), value))
+        })
         .collect()
 }
 
@@ -1069,7 +1147,11 @@ mod tests {
         let stale = now_ms() - (IDLE_LIMIT.as_millis() as u64) - 5_000;
         slot.store(stale, Ordering::Relaxed);
         assert!(
-            is_idle_expired(slot.load(Ordering::Relaxed), now_ms(), IDLE_LIMIT.as_millis() as u64),
+            is_idle_expired(
+                slot.load(Ordering::Relaxed),
+                now_ms(),
+                IDLE_LIMIT.as_millis() as u64
+            ),
             "precondition: backdated slot must look expired"
         );
 
@@ -1320,6 +1402,163 @@ mod tests {
         assert!(
             mgr.list().iter().all(|s| s.id != "mgr_test_1"),
             "session must be removed after kill"
+        );
+    }
+
+    // Regression (ConPTY natural-exit hang): a short-lived command that runs
+    // to completion on its own (`cmd /c echo` — the exact run_command stream
+    // shape) must produce its output AND exactly one on_exit with code 0,
+    // without anyone calling kill_session. Before the waiter thread this
+    // hung forever: the reader's read() never saw EOF because the session
+    // kept the pseudoconsole alive.
+    #[test]
+    fn test_manager_natural_exit_emits_on_exit() {
+        use std::sync::mpsc;
+
+        struct CollectSink {
+            tx: mpsc::Sender<String>,
+        }
+        impl PtyEventSink for CollectSink {
+            fn on_data(&self, _session_id: &str, data: &str) {
+                let _ = self.tx.send(format!("DATA:{data}"));
+            }
+            fn on_exit(&self, _session_id: &str, status: PtyExitStatus) {
+                let _ = self
+                    .tx
+                    .send(format!("EXIT:{}", status.exit_code.unwrap_or(-999)));
+            }
+        }
+
+        let mgr = PtyManager::new();
+        let (tx, rx) = mpsc::channel::<String>();
+        let (shell, args): (&str, Vec<String>) = if cfg!(target_os = "windows") {
+            (
+                "cmd.exe",
+                vec![
+                    "/d".into(),
+                    "/s".into(),
+                    "/c".into(),
+                    "echo NATURAL_EXIT_OK".into(),
+                ],
+            )
+        } else {
+            ("sh", vec!["-c".into(), "echo NATURAL_EXIT_OK".into()])
+        };
+
+        mgr.spawn(
+            "natural_exit_test",
+            SpawnOptions {
+                shell: shell.to_string(),
+                args,
+                cwd: None,
+                cols: 120,
+                rows: 40,
+                pixel_width: 0,
+                pixel_height: 0,
+                env: None,
+            },
+            Arc::new(CollectSink { tx }),
+        )
+        .expect("spawn");
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        let mut collected = String::new();
+        let mut exit_code: Option<i32> = None;
+        while std::time::Instant::now() < deadline {
+            match rx.recv_timeout(std::time::Duration::from_millis(500)) {
+                Ok(msg) => {
+                    if let Some(code) = msg.strip_prefix("EXIT:") {
+                        exit_code = code.trim().parse::<i32>().ok();
+                        break;
+                    }
+                    collected.push_str(&msg);
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+        }
+
+        assert!(
+            collected.contains("NATURAL_EXIT_OK"),
+            "expected NATURAL_EXIT_OK in drained output, got: {collected:?}"
+        );
+        assert_eq!(
+            exit_code,
+            Some(0),
+            "natural exit must fire on_exit exactly once with code 0 (got {exit_code:?})"
+        );
+        // The session must clean itself up — no zombie entry left behind.
+        assert!(
+            mgr.list().iter().all(|s| s.id != "natural_exit_test"),
+            "naturally-exited session must be removed from the registry"
+        );
+    }
+
+    // Regression (kill silence): kill_session used to remove the generation
+    // entry before the reader tidied up, so the reader considered itself a
+    // stale ghost and never emitted on_exit — JS callers awaiting exit hung
+    // until their grace timer. After a kill the sink must still receive
+    // exactly one on_exit.
+    #[test]
+    fn test_manager_kill_still_emits_on_exit() {
+        use std::sync::mpsc;
+
+        struct CollectSink {
+            tx: mpsc::Sender<String>,
+        }
+        impl PtyEventSink for CollectSink {
+            fn on_data(&self, _session_id: &str, _data: &str) {}
+            fn on_exit(&self, _session_id: &str, status: PtyExitStatus) {
+                let _ = self
+                    .tx
+                    .send(format!("EXIT:{}", status.exit_code.unwrap_or(-999)));
+            }
+        }
+
+        let mgr = PtyManager::new();
+        let (tx, rx) = mpsc::channel::<String>();
+        let shell = if cfg!(target_os = "windows") {
+            "cmd.exe"
+        } else {
+            "sh"
+        };
+
+        mgr.spawn(
+            "kill_exit_test",
+            SpawnOptions {
+                shell: shell.to_string(),
+                args: vec![],
+                cwd: None,
+                cols: 80,
+                rows: 24,
+                pixel_width: 0,
+                pixel_height: 0,
+                env: None,
+            },
+            Arc::new(CollectSink { tx }),
+        )
+        .expect("spawn");
+
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        mgr.kill_session("kill_exit_test");
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let mut exit_seen = false;
+        while std::time::Instant::now() < deadline {
+            match rx.recv_timeout(std::time::Duration::from_millis(500)) {
+                Ok(msg) => {
+                    if msg.starts_with("EXIT:") {
+                        exit_seen = true;
+                        break;
+                    }
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+        }
+        assert!(
+            exit_seen,
+            "kill_session must still deliver exactly one on_exit to the sink"
         );
     }
 }

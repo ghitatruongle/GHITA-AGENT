@@ -316,6 +316,30 @@ describe('T6.4: Document loader', () => {
     expect(result.mimeType).toBe('text/html');
     expect(result.content).toContain('Test paragraph');
   });
+
+  it('strips script/style/comment bodies and decodes entities (JS fallback parity)', async () => {
+    const html =
+      '<html><head><style>.x{}</style><script>SECRET_JS</script></head>' +
+      '<body><!-- SECRET_COMMENT --><p>Fish &amp; Chips caf&#233; &#x1F600;</p></body></html>';
+    const result = await loadDocument('test.html', Buffer.from(html));
+    expect(result.content).not.toContain('SECRET_JS');
+    expect(result.content).not.toContain('SECRET_COMMENT');
+    expect(result.content).toContain('Fish & Chips');
+    expect(result.content).toContain('café');
+    expect(result.content).toContain('\u{1F600}');
+
+    // Unclosed raw-text block drops the remainder instead of leaking it.
+    const unclosed = await loadDocument(
+      'test.html',
+      Buffer.from('<p>keep</p><script>SECRET_TAIL'),
+    );
+    expect(unclosed.content).toBe('keep');
+  });
+
+  it('keeps plain-text angle brackets intact (no tag stripping outside HTML)', async () => {
+    const result = await loadDocument('notes.txt', Buffer.from('a < b && c > d'));
+    expect(result.content).toBe('a < b && c > d');
+  });
 });
 
 // T6.5: Hindsight + autolearn seed

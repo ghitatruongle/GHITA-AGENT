@@ -442,13 +442,16 @@ describe('1 Core AI Engine Features Test Suite', () => {
     describe('TokenCalculator', () => {
       it('should estimate token size of strings via character/word heuristics', () => {
         expect(TokenCalculator.estimateStringTokens('')).toBe(0);
-        // "Hello World" -> 11 chars / 3.8 = 3. 2 words * 1.3 = 3. Max = 3
+        // Shared estimator (token-counter): ~4 chars/token heuristic when no
+        // native BPE addon. "Hello World" -> ceil(11/4)=3, 2 words * 1.3 = 3.
         expect(TokenCalculator.estimateStringTokens('Hello World')).toBe(3);
+        // 55 chars / 4 = 14 (was 15 under the old 3.8 divisor); 9 words
+        // * 1.3 = 12, so the char estimate wins.
         expect(
           TokenCalculator.estimateStringTokens(
             'This is a longer sentence for token estimation testing.',
           ),
-        ).toBe(15);
+        ).toBe(14);
       });
 
       it('should estimate token size of message arrays with conversation overhead', () => {

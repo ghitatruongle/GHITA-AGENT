@@ -112,12 +112,14 @@ pub fn extract_text(data: &[u8], mime: &str) -> String {
 /// thường nằm trong vài trăm KB XML) mà vẫn chặn được phình RAM; phần đọc
 /// thực tế còn bị `read_entry_capped` chốt chặn cả khi header khai nhỏ hơn
 /// dữ liệu thật.
+#[cfg(feature = "docx")]
 const MAX_DOCX_DOCUMENT_XML_BYTES: u64 = 16 * 1024 * 1024;
 
 /// Đọc tối đa `cap` byte từ một reader vào String. Đọc `cap + 1` byte: đủ
 /// cap để phân biệt "đúng trần" với "vượt trần"; vượt → lỗi rõ ràng cùng
 /// mẫu `map_err` của crate, không phân tích XML bị cắt nửa chừng. Byte
 /// không phải UTF-8 → lỗi đọc như `read_to_string` trước đây.
+#[cfg(feature = "docx")]
 fn read_entry_capped<S: std::io::Read>(reader: &mut S, cap: u64) -> Result<String, String> {
     use std::io::Read as _;
     let mut limited = reader.take(cap + 1);
@@ -126,9 +128,7 @@ fn read_entry_capped<S: std::io::Read>(reader: &mut S, cap: u64) -> Result<Strin
         .read_to_end(&mut bytes)
         .map_err(|e| format!("docx xml read error: {e}"))?;
     if bytes.len() as u64 > cap {
-        return Err(format!(
-            "docx xml entry exceeds size limit of {cap} bytes"
-        ));
+        return Err(format!("docx xml entry exceeds size limit of {cap} bytes"));
     }
     String::from_utf8(bytes).map_err(|e| format!("docx xml read error: {e}"))
 }
@@ -192,10 +192,7 @@ pub fn extract_docx(data: &[u8]) -> Result<String, String> {
                     {
                         out.push_str(value);
                     } else {
-                        return Err(format!(
-                            "docx xml unrecognized entity: {}",
-                            r.as_ref()
-                        ));
+                        return Err(format!("docx xml unrecognized entity: {}", r.as_ref()));
                     }
                 }
             }
@@ -235,41 +232,217 @@ pub fn load_document(path: &str, data: &[u8]) -> DocLoadResult {
     }
 }
 
-/// Strip HTML tags from raw bytes, returning readable text.
-fn strip_html_tags(data: &[u8]) -> String {
-    let html = String::from_utf8_lossy(data);
-    let mut result = String::with_capacity(html.len());
-    let mut in_tag = false;
-    let mut last_was_space = false;
+/// True when `pattern` matches `chars[start..]` (ASCII-case-insensitive).
+fn starts_with_pattern(chars: &[char], start: usize, pattern: &[char]) -> bool {
+    if start > chars.len() || pattern.len() > chars.len() - start {
+        return false;
+    }
+    pattern.iter().enumerate().all(|(offset, expected)| {
+        chars[start + offset].eq_ignore_ascii_case(expected)
+    })
+}
 
-    for ch in html.chars() {
-        if ch == '<' {
-            in_tag = true;
+/// First index ≥ `start` where `pattern` matches (ASCII-case-insensitive).
+fn find_pattern(chars: &[char], start: usize, pattern: &[char]) -> Option<usize> {
+    if pattern.is_empty() || start > chars.len() || pattern.len() > chars.len() - start {
+        return None;
+    }
+    (start..=chars.len() - pattern.len()).find(|&idx| starts_with_pattern(chars, idx, pattern))
+}
+
+/// Index of the `>` closing the tag that opens at `start`, honoring quoted
+/// attribute values (a `>` inside quotes does not end the tag).
+fn find_tag_end(chars: &[char], start: usize) -> Option<usize> {
+    let mut quote: Option<char> = None;
+    for (idx, &ch) in chars.iter().enumerate().skip(start) {
+        match quote {
+            Some(q) if ch == q => quote = None,
+            Some(_) => {}
+            None if ch == '"' || ch == '\'' => quote = Some(ch),
+            None if ch == '>' => return Some(idx),
+            None => {}
+        }
+    }
+    None
+}
+
+/// Find a raw-text close tag (`</script` / `</style`); the character after
+/// the name must not be alphanumeric, so `</scriptx>` does not close a
+/// `<script>` block.
+fn find_raw_close(chars: &[char], start: usize, pattern: &[char]) -> Option<usize> {
+    let mut search_from = start;
+    loop {
+        let close_start = find_pattern(chars, search_from, pattern)?;
+        let after = close_start + pattern.len();
+        if chars
+            .get(after)
+            .is_none_or(|ch| !ch.is_ascii_alphanumeric())
+        {
+            return Some(close_start);
+        }
+        search_from = close_start + 1;
+    }
+}
+
+/// Decode HTML entities in tag-stripped text: the six named references the
+/// JS fallback handles, plus decimal/hex numeric character references.
+/// Invalid code points (0, surrogates, > U+10FFFF) become U+FFFD per the
+/// HTML standard; unknown or malformed references stay literal.
+fn decode_html_entities(text: &str) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    let mut result = String::with_capacity(text.len());
+    let mut i = 0;
+    while i < chars.len() {
+        if chars[i] != '&' {
+            result.push(chars[i]);
+            i += 1;
             continue;
         }
-        if ch == '>' {
-            in_tag = false;
-            // Replace tag boundary with a space (unless we just added one)
+        // The farthest a well-formed reference can reach: body ≤ 32 chars.
+        let last_semi = (i + 33).min(chars.len().saturating_sub(1));
+        let semi = (i + 1..=last_semi).find(|&idx| chars[idx] == ';');
+        let Some(semi) = semi else {
+            result.push('&');
+            i += 1;
+            continue;
+        };
+        let body = &chars[i + 1..semi];
+        if !body.is_empty() && body[0] == '#' {
+            let (digits, radix, valid) = if body.len() >= 2 && (body[1] == 'x' || body[1] == 'X') {
+                let d = &body[2..];
+                (
+                    d,
+                    16,
+                    !d.is_empty() && d.len() <= 6 && d.iter().all(|c| c.is_ascii_hexdigit()),
+                )
+            } else {
+                let d = &body[1..];
+                (
+                    d,
+                    10,
+                    !d.is_empty() && d.len() <= 7 && d.iter().all(|c| c.is_ascii_digit()),
+                )
+            };
+            if valid {
+                let digits: String = digits.iter().collect();
+                let code_point = u32::from_str_radix(&digits, radix).unwrap_or(0);
+                let ch = char::from_u32(code_point)
+                    .filter(|c| *c != '\0')
+                    .unwrap_or('\u{fffd}');
+                result.push(ch);
+                i = semi + 1;
+                continue;
+            }
+        } else if !body.is_empty()
+            && body[0].is_ascii_alphabetic()
+            && body.iter().all(|c| c.is_ascii_alphanumeric())
+        {
+            let name: String = body.iter().collect::<String>().to_ascii_lowercase();
+            let decoded = match name.as_str() {
+                "amp" => Some('&'),
+                "lt" => Some('<'),
+                "gt" => Some('>'),
+                "quot" => Some('"'),
+                "apos" => Some('\''),
+                "nbsp" => Some(' '),
+                _ => None,
+            };
+            if let Some(ch) = decoded {
+                result.push(ch);
+                i = semi + 1;
+                continue;
+            }
+        }
+        // Unknown/malformed reference: emit '&' literally and rescan the
+        // body as ordinary text (the whole sequence is preserved).
+        result.push('&');
+        i += 1;
+    }
+    result
+}
+
+/// Strip HTML tags from raw bytes, returning readable text. Mirrors the JS
+/// fallback in `packages/memory/src/track6/docloader.ts`: comments and
+/// script/style blocks (including unclosed ones — the remainder is
+/// dropped rather than leaked as text) are removed wholesale, remaining
+/// tags become spaces, and entities are decoded only AFTER stripping so
+/// `&lt;` yields literal text instead of being mistaken for markup.
+/// Whitespace runs (including decoded `&nbsp;`) collapse to single spaces.
+fn strip_html_tags(data: &[u8]) -> String {
+    let html = String::from_utf8_lossy(data);
+    let chars: Vec<char> = html.chars().collect();
+    let mut stripped = String::with_capacity(html.len());
+    let mut i = 0;
+
+    while i < chars.len() {
+        if starts_with_pattern(&chars, i, &['<', '!', '-', '-']) {
+            match find_pattern(&chars, i + 4, &['-', '-', '>']) {
+                Some(end) => {
+                    stripped.push(' ');
+                    i = end + 3;
+                }
+                // Unclosed comment swallows the rest of the document.
+                None => break,
+            }
+            continue;
+        }
+        if chars[i] == '<' {
+            let mut name_start = i + 1;
+            let closing = chars.get(name_start) == Some(&'/');
+            if closing {
+                name_start += 1;
+            }
+            let mut name_end = name_start;
+            while name_end < chars.len() && chars[name_end].is_ascii_alphabetic() {
+                name_end += 1;
+            }
+            let name: String = chars[name_start..name_end]
+                .iter()
+                .collect::<String>()
+                .to_ascii_lowercase();
+            let Some(tag_end) = find_tag_end(&chars, i) else {
+                // Unterminated tag: the rest is not readable text.
+                break;
+            };
+            if !closing && (name == "script" || name == "style") {
+                let close_pattern: Vec<char> = format!("</{name}").chars().collect();
+                let Some(close_start) = find_raw_close(&chars, tag_end + 1, &close_pattern) else {
+                    // Unclosed raw-text block drops the remainder.
+                    break;
+                };
+                let Some(close_end) = find_tag_end(&chars, close_start) else {
+                    break;
+                };
+                stripped.push(' ');
+                i = close_end + 1;
+                continue;
+            }
+            stripped.push(' ');
+            i = tag_end + 1;
+            continue;
+        }
+        stripped.push(chars[i]);
+        i += 1;
+    }
+
+    let decoded = decode_html_entities(&stripped);
+    let mut result = String::with_capacity(decoded.len());
+    let mut last_was_space = true; // also trims leading whitespace
+    for ch in decoded.chars() {
+        if ch.is_whitespace() {
             if !last_was_space {
                 result.push(' ');
                 last_was_space = true;
             }
-            continue;
-        }
-        if !in_tag {
-            if ch.is_whitespace() {
-                if !last_was_space {
-                    result.push(' ');
-                    last_was_space = true;
-                }
-            } else {
-                result.push(ch);
-                last_was_space = false;
-            }
+        } else {
+            result.push(ch);
+            last_was_space = false;
         }
     }
-
-    result.trim().to_string()
+    if result.ends_with(' ') {
+        result.pop();
+    }
+    result
 }
 
 #[cfg(test)]
@@ -306,6 +479,72 @@ mod tests {
         assert!(text.contains("world"));
         assert!(!text.contains("<"));
         assert!(!text.contains(">"));
+    }
+
+    /// HTML contract parity with the JS fallback: script/style/comment
+    /// bodies never leak as text, entities decode after stripping (so
+    /// `&lt;` is literal text, not markup), numeric references decode,
+    /// invalid code points become U+FFFD, and unknown references stay
+    /// literal.
+    #[test]
+    fn strips_raw_blocks_and_decodes_entities() {
+        let html = concat!(
+            "<html><head><style>.x{color:red}SECRET_CSS</style>",
+            "<script>var s='SECRET_JS';</script></head><body>",
+            "<!-- SECRET_COMMENT -->",
+            "<p>Fish &amp; Chips &lt;tag&gt; &quot;q&quot; &apos;a&apos;</p>",
+            "<p>caf&#233; &#x1F600; bad&#0; surf&#xD800; far&#x10FFFF;</p>",
+            "<p>keep &unknown; &amp-not-an-entity</p>",
+            "<p title=\"a>b\">attr</p>",
+            "</body></html>",
+        );
+        let text = extract_text(html.as_bytes(), "text/html");
+        assert!(!text.contains("SECRET"), "raw block leaked: {text:?}");
+        assert!(text.contains("Fish & Chips"), "named amp: {text:?}");
+        assert!(
+            text.contains("<tag>"),
+            "decoded lt/gt are literal text: {text:?}"
+        );
+        assert!(text.contains("\"q\""), "quot: {text:?}");
+        assert!(text.contains("'a'"), "apos: {text:?}");
+        assert!(text.contains("café"), "decimal ref: {text:?}");
+        assert!(text.contains('\u{1F600}'), "hex ref: {text:?}");
+        assert!(
+            text.contains('\u{fffd}'),
+            "&#0; must become U+FFFD: {text:?}"
+        );
+        assert!(
+            text.matches('\u{fffd}').count() >= 2,
+            "surrogate ref must become U+FFFD too: {text:?}"
+        );
+        assert!(
+            text.contains('\u{10FFFF}'),
+            "max valid code point: {text:?}"
+        );
+        assert!(
+            text.contains("&unknown;"),
+            "unknown entity stays literal: {text:?}"
+        );
+        assert!(
+            text.contains("&amp-not-an-entity"),
+            "missing semicolon stays literal: {text:?}"
+        );
+        assert!(
+            text.contains("attr"),
+            "quoted > inside attribute must not end tag early: {text:?}"
+        );
+    }
+
+    /// An unclosed script/style/comment drops the remainder instead of
+    /// leaking its body as readable text.
+    #[test]
+    fn unclosed_raw_blocks_drop_the_remainder() {
+        let text = extract_text(b"<p>keep</p><script>SECRET_TAIL", "text/html");
+        assert_eq!(text, "keep");
+        let text = extract_text(b"<p>keep</p><style>.a{}", "text/html");
+        assert_eq!(text, "keep");
+        let text = extract_text(b"<p>keep</p><!-- SECRET_TAIL", "text/html");
+        assert_eq!(text, "keep");
     }
 
     #[test]

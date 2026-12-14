@@ -2,7 +2,9 @@
 
 //   [C] chat history 200 messages (ChatHistoryBudget)
 
-// Usage: node scripts/bench-ram.mjs [--json] [--baseline]
+// Usage: node --expose-gc scripts/bench-ram.mjs [--json] [--baseline]
+// (--expose-gc is required for heap numbers comparable to the baseline;
+// without it global.gc is unavailable and scenario() cannot collect first.)
 
 import { performance } from 'node:perf_hooks';
 import { readFileSync, writeFileSync, existsSync } from 'node:fs';
@@ -92,6 +94,9 @@ export function checkBaseline(results) {
 }
 
 if (process.argv[1] && import.meta.url === new URL(`file://${process.argv[1].replaceAll('\\', '/')}`).href) {
+  if (process.argv.includes('--baseline') && typeof global.gc !== 'function') {
+    process.stderr.write('[bench-ram] warning: --baseline without --expose-gc; global.gc unavailable, heap numbers are not comparable to docs/perf-ram-baseline.json. Re-run: node --expose-gc scripts/bench-ram.mjs --baseline\n');
+  }
   const results = runAll();
   const json = process.argv.includes('--json');
   if (json) {

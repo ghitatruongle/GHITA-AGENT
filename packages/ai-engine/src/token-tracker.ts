@@ -21,6 +21,7 @@
 
 import { AsyncLocalStorage } from 'node:async_hooks';
 import type { TokenUsage } from './types.js';
+import { estimateTokens } from './utils/token-counter.js';
 
 /** Root frame of every run's tool chain. */
 export const MAIN_REQUEST_FRAME = 'main_request';
@@ -99,7 +100,7 @@ export interface WrapAsyncGeneratorOptions {
   model?: string;
   /** Provider name recorded on the step. */
   provider?: string;
-  /** Joined prompt text — enables the len/4 estimation fallback. */
+  /** Joined prompt text — enables the shared-estimator fallback. */
   promptText?: string;
   /** Extra callback invoked with the finalized usage on clean completion
    * (the cost middleware plugs its cost/budget/telemetry logic in here). */
@@ -116,11 +117,12 @@ interface HostGlobals {
   costReportHandler?: (report: RunCostReport) => void;
 }
 
-/** Rough estimation used when the provider does not return usage — identical
- * formula to the one the cost middleware historically used (ceil(len / 4)). */
+/** Estimation used when the provider does not return usage — delegates to the
+ * shared `estimateTokens` (native BPE when available, heuristic otherwise),
+ * the same estimator the cost middleware now relies on via this helper. */
 export function estimateUsageFromLength(promptText: string, completionText: string): TokenUsage {
-  const promptTokens = Math.ceil(promptText.length / 4);
-  const completionTokens = Math.ceil(completionText.length / 4);
+  const promptTokens = estimateTokens(promptText);
+  const completionTokens = estimateTokens(completionText);
   return {
     promptTokens,
     completionTokens,

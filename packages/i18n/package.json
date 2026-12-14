@@ -1,6 +1,6 @@
 {
   "name": "@ghita/i18n",
-  "version": "0.0.2-beta",
+  "version": "0.0.2",
   "private": true,
   "sideEffects": false,
   "type": "module",

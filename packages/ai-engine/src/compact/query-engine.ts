@@ -2,6 +2,7 @@
 // usage crosses 80% threshold, saving up to 70% of prompt token costs.
 
 import type { AIMessage } from '@ghita/shared';
+import { estimateTokens as estimateTokensShared } from '../utils/token-counter.js';
 
 export interface CompactionConfig {
   maxContextTokens: number;
@@ -29,10 +30,11 @@ export class QueryEngine {
   }
 
   /**
-   * Estimate token count of a message string (approx 4 chars per token).
+   * Estimate token count of a message string via the shared estimator
+   * (native BPE when available, ~4 chars/token heuristic otherwise).
    */
   estimateTokens(text: string): number {
-    return Math.ceil(text.length / 4);
+    return estimateTokensShared(text);
   }
 
   /**

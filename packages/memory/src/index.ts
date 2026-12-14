@@ -39,7 +39,7 @@ export type {
   GuardrailConfig,
 } from './guardrail/types.js';
 
-export const MEMORY_VERSION = '0.0.2-beta';
+export const MEMORY_VERSION = '0.0.2';
 
 export interface RememberInput {
   type: MemoryEntry['type'];

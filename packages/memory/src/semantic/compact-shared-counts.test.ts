@@ -1,10 +1,15 @@
 // v1.2.0-demo1 Track 3: direct JS↔Rust parity for shared_counts_native
 // (the scoreAll core ported to crates/retrieval). Skips when the addon is
 // not built on this machine (CI Linux test job) — the golden test still
-// covers whichever path is active.
+// covers whichever path is active. The native-off describe at the bottom
+// forces the JS fallback via a neutral registerNative stub and pins
+// scoreAll/scoreImportance to the same oracle, so jsSharedCounts removal
+// stays gated on proof that still holds where the addon IS present.
 
-import { describe, it, expect } from 'vitest';
-import { loadNative } from '@ghita/native-bridge';
+import { describe, it, expect, afterEach } from 'vitest';
+import { loadNative, registerNative, unregisterNative } from '@ghita/native-bridge';
+import { MemoryCompactor } from './compact.js';
+import type { CompactableEntry } from './compact.js';
 
 interface SharedCountsNative {
   sharedCountsNative(tokens: number[][], group: number[]): number[];
@@ -100,5 +105,74 @@ describe.skipIf(!bridge.native)('shared_counts JS↔Rust parity (native addon pr
         jsSharedCounts(tokens, group),
       );
     }
+  });
+});
+
+/**
+ * Native-off proof for the JS fallback (production path, not the oracle
+ * above): registerNative('retrieval', {}) — the neutral-stub pattern from
+ * compact-jaccard-native.test.ts — shadows any on-disk .node, so a fresh
+ * MemoryCompactor can only reach jsSharedCounts()/singleSharedCount().
+ * The expected counts come from encoding each fixture's token ids back to
+ * words and letting a fresh instance score them, cross-checked against
+ * jsSharedCounts() above; frequency is derived exactly as in scoreAll
+ * (compact.ts:476: min(1, count / max(N*0.1, 1))).
+ */
+describe('shared_counts JS fallback with native forced off', () => {
+  afterEach(() => {
+    unregisterNative('retrieval');
+  });
+
+  const NOW = 1_700_000_000_000;
+
+  function entriesFromFixture(
+    tokens: number[][],
+    group: number[],
+  ): CompactableEntry[] {
+    return tokens.map((ids, i) => ({
+      id: `e${group[i]}`,
+      content: ids.map((id) => `tok${id}`).join(' '),
+      timestamp: NOW - i * 1000,
+      relevance: 0,
+    }));
+  }
+
+  for (const fx of FIXTURES) {
+    it(`${fx.name} — scoreAll frequency matches the JS oracle`, () => {
+      registerNative('retrieval', {} as never);
+      const locked = loadNative<SharedCountsNative>(
+        'retrieval',
+        undefined as unknown as SharedCountsNative,
+      );
+      expect(locked.native).toBe(true); // registered stub wins over disk
+      expect(
+        (locked.impl as { sharedCountsNative?: unknown }).sharedCountsNative,
+      ).toBeUndefined();
+
+      const entries = entriesFromFixture(fx.tokens, fx.group);
+      const scores = new MemoryCompactor({}).scoreAll(entries, NOW);
+      const expected = jsSharedCounts(fx.tokens, fx.group);
+      const n = fx.tokens.length;
+      expect(scores.map((s) => s.frequency)).toEqual(
+        expected.map((c) => Math.min(1, c / Math.max(n * 0.1, 1))),
+      );
+    });
+  }
+
+  it('scoreImportance (single-entry native leg) matches the JS oracle', () => {
+    registerNative('retrieval', {} as never);
+    const entries: CompactableEntry[] = [
+      { id: 'a', content: 'alpha beta gamma delta', timestamp: NOW - 1000, relevance: 0.5 },
+      { id: 'b', content: 'alpha beta epsilon zeta', timestamp: NOW - 2000, relevance: 0.25 },
+      { id: 'a', content: 'alpha beta gamma delta', timestamp: NOW - 3000, relevance: 0 },
+      { id: 'c', content: '', timestamp: NOW - 4000, relevance: 0 },
+    ];
+    const compactor = new MemoryCompactor({});
+    // Entry 'a' vs block [a, b, a-dup, c]: skips id-equal (self + dup),
+    // counts b (2/4 > 0.3); the empty 'c' is skipped by the size guard.
+    expect(compactor.scoreImportance(entries[0]!, entries, NOW).frequency).toBe(
+      Math.min(1, 1 / Math.max(entries.length * 0.1, 1)),
+    );
+    expect(compactor.scoreImportance(entries[3]!, entries, NOW).frequency).toBe(0);
   });
 });

@@ -14,6 +14,9 @@ on:
       - 'scripts/bench-*.mjs'
       - 'docs/coverage-tiers.json'
       - 'docs/code-review-findings.md'
+      - 'docs/perf-ram-baseline.json'
+      - 'docs/perf-unified-baseline.json'
+      - '.github/workflows/quality-gates.yml'
 
 permissions:
   contents: read
@@ -73,7 +76,7 @@ jobs:
       - name: Bench regression gates (CPU + RAM)
         run: |
           node scripts/bench-cpu.mjs --baseline
-          node scripts/bench-ram.mjs --baseline
+          node --expose-gc scripts/bench-ram.mjs --baseline
 
       - name: Upload reports
         if: always()

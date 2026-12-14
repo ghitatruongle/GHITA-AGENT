@@ -660,7 +660,6 @@ export class SecretDetector {
 
   /** Detect secrets in content */
   detect(content: string): SecretDetectionResult {
-    const lookaroundPatterns = this.patterns.filter((p) => HAS_LOOKAROUND.test(p.pattern.source));
     const scanSecrets = this.getNativeScanSecrets();
 
     if (scanSecrets) {
@@ -687,7 +686,17 @@ export class SecretDetector {
           content,
         );
         if (nativeFindings !== null) {
-          const findings = [...nativeFindings, ...this.scanPatternsJs(content, lookaroundPatterns)];
+          // Native already covered every regex-crate-compatible rule. Only
+          // JS-only lookaround rules remain; with the default table (or no
+          // lookaround customs) that subset is empty and this loop is a
+          // proven no-op — skip the call entirely instead of scanning [].
+          const lookaroundPatterns = this.patterns.filter((p) =>
+            HAS_LOOKAROUND.test(p.pattern.source),
+          );
+          const findings =
+            lookaroundPatterns.length === 0
+              ? nativeFindings
+              : [...nativeFindings, ...this.scanPatternsJs(content, lookaroundPatterns)];
           return this.finishDetection(content, findings);
         }
         // Malformed reply — fall through to the untouched JS path below.

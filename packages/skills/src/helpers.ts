@@ -1,6 +1,7 @@
 // Shared helper functions for skill implementations.
 // Extracted from index.ts for reuse across skill modules.
 
+import { platform } from 'node:process';
 import type { SkillResult } from '@ghita/shared';
 
 /** Create a successful skill result. */
@@ -62,13 +63,40 @@ export function readBoolean(
   return undefined;
 }
 
-/** Escape a shell argument for safe command-line usage. */
+/**
+ * Escape one argument so it survives as exactly one argv element.
+ *
+ * The terminal adapter only accepts a command STRING (types.ts TerminalSkillAdapter),
+ * so callers cannot avoid the shell here — the string is escaped instead.
+ * node.ts splits the command back into argv before spawning (splitCommandArgv),
+ * which keeps metacharacters inert; if the command ever reaches a real shell
+ * (node.ts falls back to shell:true for commands with unquoted operators), the
+ * quoting below remains valid POSIX sh / cmd.exe syntax.
+ *
+ * - POSIX: single quotes are fully literal; embedded single quotes use the
+ *   standard close-escape-reopen idiom (`'\''`).
+ * - win32 (cmd.exe): single quotes are NOT quoting there, so wrap in double
+ *   quotes instead. cmd.exe expands `%VAR%` even inside double quotes and the
+ *   `"..."` form is the argv quoting that spawn()'s Windows parsing honors.
+ *   `%` cannot be escaped on cmd.exe, so it is rejected outright; `"` and
+ *   newlines are likewise unrepresentable safely.
+ */
 export function escapeShellArg(arg: string): string {
+  if (platform === 'win32') {
+    if (/["\r\n]/.test(arg)) {
+      throw new Error('escapeShellArg: win32 argument contains a character that cannot be quoted safely');
+    }
+    if (arg.includes('%')) {
+      throw new Error('escapeShellArg: win32 argument contains %, which cmd.exe expands unescapably');
+    }
+    // Double every backslash: node.ts's argv splitter unescapes `\\` -> `\`
+    // inside double quotes (a lone leading `\\` of a UNC path would collapse
+    // otherwise), and CRT argv parsing collapses `\\` the same way. cmd.exe
+    // itself does not process backslashes.
+    return `"${arg.replace(/\\/g, '\\\\')}"`;
+  }
   if (!arg) return "''";
-  // Strip backtick subcommands and $() subcommands for safety
-  const sanitized = arg.replace(/`[^`]*`/g, '').replace(/\$\([^)]*\)/g, '');
-  // Wrap in single quotes, escaping any internal single quotes
-  return `'${sanitized.replace(/'/g, "'\\''")}'`;
+  return `'${arg.replace(/'/g, "'\\''")}'`;
 }
 
 /** Escape a string for safe usage in PowerShell commands. */

@@ -769,7 +769,7 @@ dependencies = [
 
 [[package]]
 name = "ghita-codegraph"
-version = "0.0.2-beta"
+version = "0.0.2"
 dependencies = [
  "napi",
  "napi-derive",
@@ -782,7 +782,7 @@ dependencies = [
 
 [[package]]
 name = "ghita-docloader"
-version = "0.0.2-beta"
+version = "0.0.2"
 dependencies = [
  "napi",
  "napi-derive",
@@ -793,7 +793,7 @@ dependencies = [
 
 [[package]]
 name = "ghita-engine"
-version = "0.0.2-beta"
+version = "0.0.2"
 dependencies = [
  "async-trait",
  "napi",
@@ -806,7 +806,7 @@ dependencies = [
 
 [[package]]
 name = "ghita-orchestration"
-version = "0.0.2-beta"
+version = "0.0.2"
 dependencies = [
  "napi",
  "napi-derive",
@@ -816,7 +816,7 @@ dependencies = [
 
 [[package]]
 name = "ghita-patch"
-version = "0.0.2-beta"
+version = "0.0.2"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -837,7 +837,7 @@ dependencies = [
 
 [[package]]
 name = "ghita-pty"
-version = "0.0.2-beta"
+version = "0.0.2"
 dependencies = [
  "dashmap",
  "libc",
@@ -849,7 +849,7 @@ dependencies = [
 
 [[package]]
 name = "ghita-retrieval"
-version = "0.0.2-beta"
+version = "0.0.2"
 dependencies = [
  "napi",
  "napi-derive",
@@ -857,7 +857,7 @@ dependencies = [
 
 [[package]]
 name = "ghita-routing"
-version = "0.0.2-beta"
+version = "0.0.2"
 dependencies = [
  "napi",
  "napi-derive",
@@ -867,7 +867,7 @@ dependencies = [
 
 [[package]]
 name = "ghita-sandbox"
-version = "0.0.2-beta"
+version = "0.0.2"
 dependencies = [
  "libc",
  "napi",
@@ -876,7 +876,7 @@ dependencies = [
 
 [[package]]
 name = "ghita-secscan"
-version = "0.0.2-beta"
+version = "0.0.2"
 dependencies = [
  "memchr",
  "napi",
@@ -887,7 +887,7 @@ dependencies = [
 
 [[package]]
 name = "ghita-store"
-version = "0.0.2-beta"
+version = "0.0.2"
 dependencies = [
  "napi",
  "napi-derive",
@@ -897,7 +897,7 @@ dependencies = [
 
 [[package]]
 name = "ghita-tokenizer"
-version = "0.0.2-beta"
+version = "0.0.2"
 dependencies = [
  "napi",
  "napi-derive",

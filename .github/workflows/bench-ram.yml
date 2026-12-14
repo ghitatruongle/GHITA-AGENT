@@ -10,8 +10,13 @@ on:
       - 'packages/ai-engine/src/cache/**'
       - 'packages/code-graph/**'
       - 'scripts/bench-ram.mjs'
+      - 'scripts/bench-cpu.mjs'
+      - 'scripts/bench-unified.mjs'
       - 'scripts/check-resource-budget.mjs'
       - 'docs/resource-budget.json'
+      - 'docs/perf-ram-baseline.json'
+      - 'docs/perf-unified-baseline.json'
+      - '.github/workflows/bench-ram.yml'
 
 permissions:
   contents: read
@@ -39,7 +44,7 @@ jobs:
         run: pnpm --filter @ghita/resource-budget... build
 
       - name: RAM benchmark + regression gate
-        run: node scripts/bench-ram.mjs --baseline
+        run: node --expose-gc scripts/bench-ram.mjs --baseline
 
       - name: Resource budget gate
         run: node scripts/check-resource-budget.mjs

@@ -25,4 +25,4 @@ export type { TranslatorOptions } from './translator.js';
 
 export { loadDictionaries, rawDictionaries, translatorFor } from './loader.js';
 
-export const I18N_VERSION = '0.0.2-beta';
+export const I18N_VERSION = '0.0.2';

@@ -30,7 +30,34 @@ interface RetrievalNative {
   // addons built before this export existed probe to null and keep the
   // cosineBatch / JS paths below, byte-identical.
   cosineBatchFlat?: (query: Float64Array, flat: Float64Array, dim: number) => number[];
+  // Rust crates/retrieval `rrf_fuse` (napi.rs:82): ranked id lists in,
+  // {ids,scores} out. Ids are u32, so string ids cross via a JS-side vocab
+  // (index space) — see `reciprocalRankFusion`. JS export is camelCase
+  // (`rrfFuse`); snake_case accepted too (older/hand-built addons).
+  rrfFuse?: RrfFuseFn;
+  rrf_fuse?: RrfFuseFn;
+  // Rust crates/retrieval `vector_search` (napi.rs:105): f32 top-K cosine
+  // over a flat corpus. JS export is camelCase (`vectorSearch`).
+  vectorSearch?: VectorSearchFn;
+  vector_search?: VectorSearchFn;
 }
+
+/** Signature of crates/retrieval `rrf_fuse` (napi.rs:82-101). */
+type RrfFuseFn = (
+  rankedLists: number[][],
+  weights: number[] | undefined,
+  k: number | undefined,
+  topK: number | undefined,
+) => { ids: ArrayLike<number>; scores: ArrayLike<number> };
+
+/** Signature of crates/retrieval `vector_search` (napi.rs:105-153). */
+type VectorSearchFn = (
+  query: Float32Array,
+  corpusIds: Uint32Array,
+  corpusFlat: Float32Array,
+  dim: number,
+  topK: number | undefined,
+) => { ids: ArrayLike<number>; scores: ArrayLike<number> };
 
 /** Signature shared by both native batch legs (see `RetrievalNative`). */
 type CosineBatchFn = (
@@ -64,6 +91,119 @@ function toValidScores(raw: unknown, expectedLength: number): number[] | null {
 
 const retrievalBridge = () =>
   loadNative<RetrievalNative>('retrieval', undefined as unknown as RetrievalNative);
+
+/**
+ * Probes for `rrfFuse` / `vectorSearch` (below) are memos keyed by the impl
+ * object identity: `reciprocalRankFusion` is a free function called outside
+ * any retriever, and re-running each known-answer probe on every call would
+ * eat the native win. Keying on identity keeps test fakes isolated (a fresh
+ * fake object re-probes) and a stable addon probes exactly once.
+ */
+const rrfProbeCache = new WeakMap<object, RrfFuseFn | null>();
+const vectorProbeCache = new WeakMap<object, VectorSearchFn | null>();
+
+/** Resolve (and memoise) the `rrf_fuse` export on an impl, or null. */
+function resolveRrfFuse(impl: RetrievalNative | undefined): RrfFuseFn | null {
+  if (!impl) return null;
+  const cached = rrfProbeCache.get(impl);
+  if (cached !== undefined) return cached;
+  const resolved = probeRrfFuse(impl);
+  rrfProbeCache.set(impl, resolved);
+  return resolved;
+}
+
+/** Resolve (and memoise) the `vector_search` export on an impl, or null. */
+function resolveVectorSearch(impl: RetrievalNative | undefined): VectorSearchFn | null {
+  if (!impl) return null;
+  const cached = vectorProbeCache.get(impl);
+  if (cached !== undefined) return cached;
+  const resolved = probeVectorSearch(impl);
+  vectorProbeCache.set(impl, resolved);
+  return resolved;
+}
+
+/** Normalise a native `{ids, scores}` reply; null when malformed. */
+function toValidIdScores(
+  raw: unknown,
+  maxIdExclusive: number,
+): { ids: number[]; scores: number[] } | null {
+  if (raw == null || typeof raw !== 'object') return null;
+  const { ids, scores } = raw as { ids?: unknown; scores?: unknown };
+  if (ids == null || scores == null || typeof ids !== 'object' || typeof scores !== 'object') {
+    return null;
+  }
+  const idList = ids as ArrayLike<unknown>;
+  const scoreList = scores as ArrayLike<unknown>;
+  const len = idList.length;
+  if (typeof len !== 'number' || len !== scoreList.length || len > maxIdExclusive) return null;
+  const outIds = new Array<number>(len);
+  const outScores = new Array<number>(len);
+  const seen = new Set<number>();
+  for (let i = 0; i < len; i++) {
+    const id = idList[i];
+    const score = scoreList[i];
+    if (
+      typeof id !== 'number' ||
+      !Number.isInteger(id) ||
+      id < 0 ||
+      id >= maxIdExclusive ||
+      seen.has(id) ||
+      typeof score !== 'number' ||
+      !Number.isFinite(score)
+    ) {
+      return null;
+    }
+    seen.add(id);
+    outIds[i] = id;
+    outScores[i] = score;
+  }
+  return { ids: outIds, scores: outScores };
+}
+
+/**
+ * Probe `rrf_fuse` against a known answer: lists [[10,20],[20,30]] at k=60
+ * must fuse to 20 first (≈2/61), then 10 and 30 (≈1/61 each, order between
+ * the ties free). Scores cross as f32, hence the tolerance. Any missing /
+ * renamed / throwing / malformed export resolves to null → pure JS RRF.
+ */
+function probeRrfFuse(impl: RetrievalNative): RrfFuseFn | null {
+  const fn = impl.rrfFuse ?? impl.rrf_fuse;
+  if (typeof fn !== 'function') return null;
+  try {
+    const fused = toValidIdScores(fn([[10, 20], [20, 30]], undefined, 60, 3), 31);
+    if (!fused || fused.ids.length !== 3 || fused.ids[0] !== 20) return null;
+    if (Math.abs((fused.scores[0] ?? 0) - 2 / 61) > 1e-6) return null;
+    if (Math.abs((fused.scores[1] ?? 0) - 1 / 61) > 1e-6) return null;
+    if (Math.abs((fused.scores[2] ?? 0) - 1 / 61) > 1e-6) return null;
+  } catch {
+    return null;
+  }
+  return fn;
+}
+
+/**
+ * Probe `vector_search` against a known answer: corpus ids [7,9] holding
+ * [1,0] and [0,1] (dim=2), query [1,0], topK=2 must return both ids with
+ * scores ≈[1,0] (f32 crossing — tolerance, not bitwise). Missing / renamed /
+ * throwing / malformed resolves to null → the f64 `cosineBatch` / JS legs.
+ */
+function probeVectorSearch(impl: RetrievalNative): VectorSearchFn | null {
+  const fn = impl.vectorSearch ?? impl.vector_search;
+  if (typeof fn !== 'function') return null;
+  try {
+    const found = toValidIdScores(
+      fn(new Float32Array([1, 0]), new Uint32Array([7, 9]), new Float32Array([1, 0, 0, 1]), 2, 2),
+      10,
+    );
+    if (!found || found.ids.length !== 2 || found.ids[0] !== 7 || found.ids[1] !== 9) return null;
+    if (Math.abs((found.scores[0] ?? 0) - 1) > 1e-6 || Math.abs((found.scores[1] ?? 0)) > 1e-6) {
+      return null;
+    }
+  } catch {
+    return null;
+  }
+  return fn;
+}
 
 /**
  * Probe `cosineBatch` once per HybridRetriever instance (same gating rule
@@ -249,11 +389,24 @@ export function cosineSimilarity(a: number[], b: number[]): number {
   return denom === 0 ? 0 : dot / denom;
 }
 
-/** Reciprocal Rank Fusion over ranked id lists. */
+/**
+ * Reciprocal Rank Fusion over ranked id lists.
+ *
+ * Native leg first (`rrfFuse` / crates/retrieval `rrf_fuse`): each list's
+ * ids are ranked by score on the JS side (Rust takes pre-ranked u32 id
+ * lists), string ids cross through a vocab index, and the fused numbers
+ * come back f32 (Rust `QueryResult.scores` is `Float32Array`) — downstream
+ * only sorts by them, so ordering is preserved while exact score equality
+ * with the JS path holds only up to f32 rounding. Any probe/validation
+ * failure or vocabulary overflow falls back to the original JS fusion
+ * below, unchanged.
+ */
 export function reciprocalRankFusion(
   lists: Array<Map<string, number>>,
   k = 60,
 ): Map<string, number> {
+  const native = nativeRankFusion(lists, k);
+  if (native) return native;
   const fused = new Map<string, number>();
   for (const list of lists) {
     const ranked = [...list.entries()].sort((a, b) => b[1] - a[1]);
@@ -262,6 +415,53 @@ export function reciprocalRankFusion(
     });
   }
   return fused;
+}
+
+/** `rrf_fuse` path of `reciprocalRankFusion`; null → caller runs pure JS. */
+function nativeRankFusion(
+  lists: Array<Map<string, number>>,
+  k: number,
+): Map<string, number> | null {
+  // Rust defaults k<=0 to 60 (lib.rs:212); JS fuses at the given k, so a
+  // non-positive k must stay on the JS path to keep scores identical.
+  if (!Number.isFinite(k) || k <= 0) return null;
+  const bridge = retrievalBridge();
+  if (!bridge.native) return null;
+  const fuse = resolveRrfFuse(bridge.impl);
+  if (!fuse) return null;
+  try {
+    const vocab = new Map<string, number>();
+    const rankedLists: number[][] = [];
+    let total = 0;
+    for (const list of lists) {
+      total += list.size;
+      const ranked = [...list.entries()].sort((a, b) => b[1] - a[1]);
+      rankedLists.push(
+        ranked.map(([id]) => {
+          let index = vocab.get(id);
+          if (index === undefined) {
+            index = vocab.size;
+            vocab.set(id, index);
+          }
+          return index;
+        }),
+      );
+    }
+    if (total === 0 || vocab.size > 0xffffffff) return null;
+    const fused = toValidIdScores(fuse(rankedLists, undefined, k, total), vocab.size);
+    if (!fused || fused.ids.length !== vocab.size) return null;
+    const byIndex = [...vocab.entries()];
+    const out = new Map<string, number>();
+    for (let i = 0; i < fused.ids.length; i++) {
+      const entry = byIndex[fused.ids[i] ?? -1];
+      const score = fused.scores[i];
+      if (!entry || score === undefined) return null;
+      out.set(entry[0], score);
+    }
+    return out;
+  } catch {
+    return null;
+  }
 }
 
 export interface HybridRetrieverOptions {
@@ -277,6 +477,9 @@ export class HybridRetriever {
   // Probed once in the constructor; null → cosineBatch / JS legs below.
   // Disabled per-instance (set null) on the first malformed flat reply.
   private cosineBatchFlat: CosineBatchFlatFn | null;
+  // Probed once in the constructor (`vector_search`, crates/retrieval);
+  // null → the f64 legs above / JS. f32 scores only, see `cosineScores`.
+  private vectorSearch: VectorSearchFn | null;
 
   constructor(
     private readonly chunks: readonly Chunk[],
@@ -299,6 +502,8 @@ export class HybridRetriever {
       options.useNative === false ? null : probeCosineBatch(bridge?.impl);
     this.cosineBatchFlat =
       options.useNative === false ? null : probeCosineBatchFlat(bridge?.impl);
+    this.vectorSearch =
+      options.useNative === false ? null : resolveVectorSearch(bridge?.impl);
   }
 
   /** Retrieve with BM25 + vector fused by RRF. */
@@ -342,17 +547,24 @@ export class HybridRetriever {
 
   /**
    * Cosine of `query` against every candidate, index-aligned with the input.
-   * Legs, in order (scores identical by contract at every leg):
+   * Legs, in order (f64 legs: scores identical by contract; the f32
+   * `vectorSearch` leg is approximate by construction, see below):
    * 1. flat buffer (`cosineBatchFlat`) — one Float64Array crossing;
    * 2. Vec<Vec<>> (`cosineBatch`) — the week-1 native leg;
-   * 3. the plain JS loop.
+   * 3. `vectorSearch` (`vector_search`, crates/retrieval) — Rust top-K
+   *    over a Float32 corpus, probed once per instance. It must defend
+   *    itself instead of inheriting the f64 guarantee: the Rust core
+   *    scores in f32 with a 1e-9 denominator cutoff (lib.rs:246-268) and
+   *    returns `Float32Array` scores, so near-zero norms threshold to 0
+   *    and results can differ from the JS f64 loop in the last ulps;
+   * 4. the plain JS loop.
    * The flat leg only fires when EVERY candidate has exactly the query's
    * length (dim > 0): the flat layout has no per-slice length, so a ragged
    * candidate would silently re-slice its neighbours — mismatched lengths
    * keep the old legs, whose per-candidate mismatch→0 rule is preserved.
    * A malformed native reply (wrong length / non-finite / throw) disables
    * THAT leg for this instance and recomputes with the next leg within the
-   * same call — scores never change.
+   * same call — after a malformed f32 reply that means the exact JS loop.
    */
   private cosineScores(query: readonly number[], candidates: readonly number[][]): number[] {
     const flat = this.cosineBatchFlat;
@@ -394,6 +606,51 @@ export class HybridRetriever {
         // fall through to JS
       }
       this.cosineBatch = null;
+    }
+    const vectorSearch = this.vectorSearch;
+    if (vectorSearch && candidates.length > 0 && query.length > 0) {
+      const dim = query.length;
+      let uniform = true;
+      for (const candidate of candidates) {
+        if (candidate.length !== dim) {
+          uniform = false;
+          break;
+        }
+      }
+      if (uniform) {
+        try {
+          const flat = new Float32Array(candidates.length * dim);
+          for (let i = 0; i < candidates.length; i++) {
+            const candidate = candidates[i] ?? [];
+            for (let j = 0; j < dim; j++) {
+              flat[i * dim + j] = candidate[j] ?? 0;
+            }
+          }
+          const corpusIds = new Uint32Array(candidates.length);
+          for (let i = 0; i < candidates.length; i++) corpusIds[i] = i;
+          // f32 leg only: scores leave Rust as Float32Array (napi.rs:148),
+          // so exact f64 equality with the JS loop is NOT claimed here —
+          // down the line they are only thresholded (>=) and RRF-ranked.
+          // The f64 legs above stay preferred whenever present.
+          const found = toValidIdScores(
+            vectorSearch(Float32Array.from(query), corpusIds, flat, dim, candidates.length),
+            candidates.length,
+          );
+          if (found && found.ids.length === candidates.length) {
+            const scores = new Array<number>(candidates.length);
+            for (let i = 0; i < found.ids.length; i++) {
+              const id = found.ids[i] ?? -1;
+              const score = found.scores[i];
+              if (score === undefined) throw new Error('vector_search: short reply');
+              scores[id] = score;
+            }
+            return scores;
+          }
+        } catch {
+          // fall through to JS
+        }
+        this.vectorSearch = null;
+      }
     }
     return candidates.map((candidate) => cosineSimilarity([...query], candidate));
   }

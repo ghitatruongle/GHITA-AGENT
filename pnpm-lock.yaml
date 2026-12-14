@@ -855,6 +855,9 @@ importers:
 
   packages/shared:
     dependencies:
+      '@ghita/native-bridge':
+        specifier: workspace:*
+        version: link:../native-bridge
       better-sqlite3:
         specifier: ^12.10.0
         version: 12.10.0

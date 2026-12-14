@@ -42,5 +42,5 @@ Xem [Getting Started](./getting-started) để bắt đầu hoặc
 
 ## Phiên bản hiện tại
 
-**0.0.2-beta** — phiên bản hiện tại của toàn bộ monorepo (xem `package.json` gốc).
+**0.0.2** — phiên bản hiện tại của toàn bộ monorepo (xem `package.json` gốc).
 Các cổng kiểm định release chạy trong CI (`.github/workflows/`).

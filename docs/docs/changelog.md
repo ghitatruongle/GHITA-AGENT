@@ -7,7 +7,20 @@ sidebar_position: 5
 
 # Changelog
 
-## 0.0.3 (current)
+## 0.0.2 (current)
+
+> Bản đầy đủ: [CHANGELOG.md](https://github.com/ghitatruongle/GHITA-AGENT/blob/main/CHANGELOG.md) ở gốc repo.
+
+- Patch application now refuses to write outside the project directory: parent-directory escapes and symlink escapes are rejected before touching disk.
+- Sandbox execution fails closed for commands requiring approval when the OS-level sandbox is unavailable, instead of running unsandboxed.
+- Phone–desktop pairing seals auth tokens with v2 (PBKDF2-HMAC-SHA256 + AES-256-GCM); the mobile app still opens legacy v1 seals but warns to update the desktop app.
+- The web-fetch tool re-validates the URL at every redirect hop (max 5): private/LAN hosts, loopback, and cloud metadata endpoints are blocked.
+- AI provider requests now default to a 60-second timeout when none is configured.
+- Chat responses are cached per provider and model, and a cached reply is reused only when that pair matches.
+- The desktop installer bundles prebuilt Rust native modules, and the release pipeline audits them (present, hashed, loadable) before signing.
+- Heavy features prefer prebuilt Rust modules (native-first) and fall back to JavaScript when a module is missing; two new Rust modules were added: task-based provider/model routing and the session orchestration core.
+- The release gate now also runs RustSec auditing and cargo-deny license/ban checks before packaging.
+- v0.0.2-beta (tag at 7e66ace5, ten follow-up CI-fix commits) is the freeze point for the official 0.0.2 release.
 
 ### Sprint 7 — UX & Automation (5 phases)
 

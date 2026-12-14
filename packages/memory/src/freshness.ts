@@ -6,17 +6,20 @@ import {
   batchCosineScores,
   batchDecayScores,
   cosineSimilarityJS,
+  scoreEntriesNative,
   type BatchCosineFn,
   type BatchDecayFn,
+  type ScoreEntriesFn,
+  type ScoreEntryInput,
 } from './semantic/rustAddon.js';
 
 // Optional Rust NAPI bindings: probed + validated inside rustAddon.ts
-// (batchCosineScores / batchDecayScores keep the exact JS loops below as
-// fallback). The previous local probe required './rust/index.node' with a
-// bare CJS `require`, which never resolves in this ESM package nor matches
-// the addon location (rust-napi/index.node), so the native batch path in
-// retrieveEnhanced was dead code. An injectable impl pair exists for
-// equivalence tests; production callers pass nothing.
+// (batchCosineScores / batchDecayScores / scoreEntriesNative keep the exact
+// JS loops below as fallback). The previous local probe required
+// './rust/index.node' with a bare CJS `require`, which never resolves in
+// this ESM package nor matches the addon location (rust-napi/index.node),
+// so the native batch path in retrieveEnhanced was dead code. An injectable
+// impl triple exists for equivalence tests; production callers pass nothing.
 
 // Types
 
@@ -201,7 +204,11 @@ export function retrieveEnhanced(
   entries: MemoryEntry[],
   options: MultiSignalRetrievalOptions,
   // Test seam only (see batchCosineScores); production callers omit it.
-  nativeImpl?: { batchCosine?: BatchCosineFn | null; batchDecay?: BatchDecayFn | null },
+  nativeImpl?: {
+    batchCosine?: BatchCosineFn | null;
+    batchDecay?: BatchDecayFn | null;
+    scoreEntries?: ScoreEntriesFn | null;
+  },
 ): MemorySearchResult[] {
   const now = options.now ?? Date.now();
   const query = options.query ?? '';
@@ -281,6 +288,129 @@ export function retrieveEnhanced(
       }
     }
   }
+
+  // --- Whole-entry native kernel (decay.rs scoreEntries) ---------------
+  // When the probed addon is available, one rayon pass computes all
+  // four signals signal-for-signal per the decay.rs parity contract:
+  // this pre-resolves per-entry half-life (namespace), importance and
+  // frequency (fallbacks stay here in TS) and the keyword text score
+  // (JS token overlap, only on the no-queryVector path — the kernel
+  // consults it only when no vector cosine applies), then consumes
+  // the kernel's filtered/sorted/truncated rows by original index.
+  // Any probe/validation failure returns null from scoreEntriesNative
+  // and the exact JS loop below runs unchanged.
+  let nativeResults: MemorySearchResult[] | null = null;
+  {
+    let textScores: number[] | null = null;
+    if (!queryVector) {
+      textScores = new Array<number>(entries.length).fill(0);
+      if (queryTokens.size > 0) {
+        for (let ei = 0; ei < entries.length; ei++) {
+          const entry = entries[ei];
+          if (!entry) continue;
+          const entryTokens = tokenize(entry.content);
+          if (entryTokens.size === 0) continue;
+          let intersection = 0;
+          for (const t of queryTokens) {
+            if (entryTokens.has(t)) intersection++;
+          }
+          textScores[ei] = intersection / queryTokens.size;
+        }
+      }
+    }
+
+    const scoringEntries: ScoreEntryInput[] = [];
+    let scoringOk = true;
+    // Non-finite inputs must stay on the JS path: the kernel's Rust
+    // clamps swallow NaN (decay_score(NaN) -> 1.0, finite composite)
+    // where JS propagates NaN and then drops the entry at the
+    // minScore comparison. Weights/query-vector are checked the same
+    // way (verified against the built addon).
+    if (
+      !Number.isFinite(recencyWeight) ||
+      !Number.isFinite(semanticWeight) ||
+      !Number.isFinite(importanceWeight) ||
+      !Number.isFinite(frequencyWeight) ||
+      !Number.isFinite(minScore) ||
+      (queryVector && !queryVector.every((v) => Number.isFinite(v)))
+    ) {
+      scoringOk = false;
+    }
+    for (let ei = 0; scoringOk && ei < entries.length; ei++) {
+      const entry = entries[ei];
+      if (!entry) {
+        scoringOk = false;
+        break;
+      }
+      const ns = (entry.metadata?.namespace as string) || entry.type || 'default';
+      const halfLife = namespaceHalfLifes[ns] ?? defaultHalfLife;
+      const importance =
+        typeof entry.relevance === 'number'
+          ? entry.relevance
+          : typeof entry.metadata?.importance === 'number'
+            ? entry.metadata.importance
+            : typeof entry.metadata?._importance === 'number'
+              ? entry.metadata._importance
+              : 0.5;
+      const accessCount =
+        typeof entry.metadata?.accessCount === 'number'
+          ? entry.metadata.accessCount
+          : typeof entry.metadata?._accessCount === 'number'
+            ? entry.metadata._accessCount
+            : 0;
+      if (!Number.isFinite(entry.timestamp) || entry.timestamp < 0) {
+        scoringOk = false;
+        break;
+      }
+      const vector = queryVector
+        ? ((entry as unknown as { vector?: number[] }).vector || entry.metadata?.vector)
+        : undefined;
+      if (Array.isArray(vector) && !(vector as number[]).every((v) => Number.isFinite(v))) {
+        scoringOk = false;
+        break;
+      }
+      scoringEntries.push({
+        id: entry.id,
+        timestamp: entry.timestamp,
+        // `undefined` (never null) for "no vector": the addon rejects
+        // null for Option<Vec<f64>> fields.
+        vector: Array.isArray(vector) ? (vector as number[]) : undefined,
+        importance,
+        frequency: Math.min(1.0, accessCount / 10),
+        textScore: textScores ? (textScores[ei] ?? 0) : undefined,
+        halfLifeMs: halfLife,
+        accessCount,
+      });
+    }
+
+    if (scoringOk) {
+      const rows = scoreEntriesNative(
+        scoringEntries,
+        queryVector ?? null,
+        recencyWeight,
+        semanticWeight,
+        importanceWeight,
+        frequencyWeight,
+        defaultHalfLife,
+        now,
+        minScore,
+        limit,
+        nativeImpl?.scoreEntries,
+      );
+      if (rows) {
+        nativeResults = [];
+        for (const row of rows) {
+          const source = entries[row.index];
+          if (!source) {
+            nativeResults = null;
+            break;
+          }
+          nativeResults.push({ entry: { ...source }, score: row.score });
+        }
+      }
+    }
+  }
+  if (nativeResults) return nativeResults;
 
   const results: MemorySearchResult[] = [];
 

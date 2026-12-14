@@ -11,11 +11,11 @@ use std::path::PathBuf;
 use super::file_system::CreateDirectoryOptions;
 use super::file_system::ExecutorFileSystem;
 use super::file_system::FileSystemSandboxContext;
-use super::file_system::ensure_real_path_within_cwd;
 use super::file_system::GetMetadataOptions;
 use super::file_system::ReadFileOptions;
 use super::file_system::RemoveOptions;
 use super::file_system::WriteFileOptions;
+use super::file_system::ensure_real_path_within_cwd;
 use super::path_uri::PathUri;
 use super::path_uri::PathUriParseError;
 use anyhow::Context;
@@ -662,12 +662,14 @@ async fn apply_hunks_to_files(
                     if follow_symlinks {
                         let cwd_path = cwd.to_path_buf();
                         let target_path = path_uri.to_path_buf();
-                        ensure_real_path_within_cwd(&cwd_path, &target_path).with_context(|| {
-                            format!(
-                                "refusing to write through symlink escaping workspace: {}",
-                                target_path.display()
-                            )
-                        })?;
+                        ensure_real_path_within_cwd(&cwd_path, &target_path).with_context(
+                            || {
+                                format!(
+                                    "refusing to write through symlink escaping workspace: {}",
+                                    target_path.display()
+                                )
+                            },
+                        )?;
                     }
                     try_write!(
                         fs.write_file(
@@ -913,7 +915,9 @@ mod containment_tests {
 
         let error = apply_ok(patch, &cwd).err().unwrap();
         assert!(
-            error.to_string().contains("must resolve to a relative descendant"),
+            error
+                .to_string()
+                .contains("must resolve to a relative descendant"),
             "unexpected error: {error}"
         );
         assert!(!dir.path().parent().unwrap().join("escape.txt").exists());
@@ -945,7 +949,9 @@ mod containment_tests {
 
         let error = apply_ok(patch, &cwd).err().unwrap();
         assert!(
-            error.to_string().contains("must resolve to a relative descendant"),
+            error
+                .to_string()
+                .contains("must resolve to a relative descendant"),
             "unexpected error: {error}"
         );
         assert!(!dir.path().parent().unwrap().join("escape.txt").exists());
@@ -970,7 +976,9 @@ mod containment_tests {
 
         let error = apply_ok(&patch, &cwd).err().unwrap();
         assert!(
-            error.to_string().contains("must resolve to a relative descendant"),
+            error
+                .to_string()
+                .contains("must resolve to a relative descendant"),
             "unexpected error: {error}"
         );
         assert!(!abs_dest.exists());

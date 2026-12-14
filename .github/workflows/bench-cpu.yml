@@ -12,6 +12,9 @@ on:
       - 'packages/native-bridge/**'
       - 'crates/**'
       - 'scripts/bench-*.mjs'
+      - 'docs/perf-ram-baseline.json'
+      - 'docs/perf-unified-baseline.json'
+      - '.github/workflows/bench-cpu.yml'
 
 permissions:
   contents: read
@@ -35,8 +38,17 @@ jobs:
       - name: Install pnpm deps
         run: pnpm install --frozen-lockfile
 
-      - name: Build code-graph (bench imports dist/ast-parser.js)
-        run: pnpm --filter @ghita/code-graph... build
+      - name: Build bench-imported packages
+        # Neither bench script is standalone: bench-cpu.mjs dynamically imports
+        # packages/code-graph/dist/ast-parser.js (runAll), and bench-unified.mjs
+        # imports dist from native-bridge (top-level), ingest/retrieval,
+        # code-graph/ast-parser, ai-engine (lru-cache, sse-stream) and security
+        # (mintHashcash), plus helpers from bench-cpu.mjs. So this build must
+        # cover native-bridge + ingest + code-graph + ai-engine + security for
+        # BOTH bench-cpu and bench-unified. The old code-graph-only build left
+        # ingest/dist missing -> ERR_MODULE_NOT_FOUND.
+        run: |
+          pnpm --filter @ghita/native-bridge... --filter @ghita/ingest... --filter @ghita/code-graph... --filter @ghita/ai-engine... --filter @ghita/security... build
 
       - name: CPU benchmark + regression gate (JS)
         run: node scripts/bench-cpu.mjs --baseline

@@ -100,4 +100,4 @@ export type {
   RotationEvent,
 } from './types.js';
 
-export const SECURITY_VERSION = '0.0.2-beta';
+export const SECURITY_VERSION = '0.0.2';

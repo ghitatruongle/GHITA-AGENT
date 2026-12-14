@@ -4,7 +4,7 @@
 //   crates/secscan · crates/retrieval · crates/codegraph · packages/memory/rust-napi
 // Outputs land next to each crate dir (*.node) where @ghita/native-bridge and
 // the memory loader probe for them.
-// Usage: node scripts/build-native.mjs [--skip-tests] [--disk-check-only] [--stage-only]
+// Usage: node scripts/build-native.mjs [--skip-tests] [--disk-check-only] [--stage-only] [--target <triple>]
 
 import { execSync, execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
@@ -20,7 +20,7 @@ import {
 import { resolve, dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-import { currentNapiSuffix } from './lib/napi-target.mjs';
+import { currentNapiSuffix, napiSuffixFromTriple } from './lib/napi-target.mjs';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const skipTests = process.argv.includes('--skip-tests');
@@ -28,6 +28,25 @@ const diskCheckOnly = process.argv.includes('--disk-check-only');
 // Re-stage already-built `.node` files without rebuilding. Useful after a
 // `cargo test` run, and in CI when the addons came out of the cache.
 const stageOnly = process.argv.includes('--stage-only');
+// Optional explicit Rust target triple (G0-a), e.g. `--target aarch64-apple-darwin`.
+// When given it is passed to every `napi build` and staging fails hard on any
+// addon that does not match it — a release job must never silently proceed
+// with host-triple (or foreign) addons. Missing value or unmappable triple is
+// a hard error (exit 1), not a warn-continue.
+const targetArgIndex = process.argv.indexOf('--target');
+const targetTripleArg = targetArgIndex >= 0 ? process.argv[targetArgIndex + 1] : null;
+if (targetArgIndex >= 0 && !targetTripleArg) {
+  console.error('[build-native] ERROR: --target requires a value, e.g. --target x86_64-pc-windows-msvc');
+  process.exit(1);
+}
+const requiredSuffix = targetTripleArg ? napiSuffixFromTriple(targetTripleArg) : null;
+if (targetTripleArg && !requiredSuffix) {
+  console.error(
+    `[build-native] ERROR: cannot map --target "${targetTripleArg}" to a napi suffix ` +
+      '(expected e.g. x86_64-pc-windows-msvc, aarch64-apple-darwin, x86_64-unknown-linux-gnu/-musl).',
+  );
+  process.exit(1);
+}
 
 /** Abort build when the workspace drive is close to full (plan v0.0.2-preview GC#5).
  *  Warn-only during real builds; `--disk-check-only` exits 3 when below the floor. */
@@ -92,9 +111,12 @@ if (!stageOnly) {
   for (const crate of ADDON_CRATES) {
     const cwd = join(root, crate.dir);
     const featureArgs = crate.args.join(' ');
-    console.log(`\n== napi build ${crate.name} (${crate.dir}) ==`);
+    // Cross-target builds (e.g. macOS matrix on an Intel runner) must name the
+    // triple explicitly; without --target napi builds for the host only.
+    const targetFlag = targetTripleArg ? ` --target ${targetTripleArg}` : '';
+    console.log(`\n== napi build ${crate.name} (${crate.dir})${targetTripleArg ? ` [target=${targetTripleArg}]` : ''} ==`);
     sh(
-      `pnpm --filter @ghita/memory exec napi build --cwd "${cwd.replaceAll('\\', '/')}" --platform --release ${featureArgs}`,
+      `pnpm --filter @ghita/memory exec napi build --cwd "${cwd.replaceAll('\\', '/')}" --platform --release${targetFlag} ${featureArgs}`,
       { cwd: root },
     );
   }
@@ -126,7 +148,9 @@ const MANIFEST_PATH = join(BINARIES_DIR, 'manifest.json');
  * get its artifacts staged under an `-msvc` name the loader will never find.
  */
 function platformSuffix() {
-  return currentNapiSuffix();
+  // An explicit --target wins over the host probe: staging must use the
+  // suffix the build was asked for, not whatever this machine happens to be.
+  return requiredSuffix ?? currentNapiSuffix();
 }
 
 function sha256(file) {
@@ -163,6 +187,15 @@ function stageAddons() {
     let pickTriple = suffix;
     if (preferred.length > 0) {
       pick = preferred[0];
+    } else if (requiredSuffix) {
+      // G0-a: an explicit --target is a hard contract. A missing/wrong-triple
+      // build is a failed release build, not a warn-continue — exit 1 instead
+      // of staging a foreign or unverified-ABI file under a release name.
+      console.error(
+        `[stage] ERROR: no ${requiredSuffix} build for ${crate.name} (expected "${crate.name}.${requiredSuffix}.node"); ` +
+          `found: ${files.join(', ') || '(none)'}. Aborting — rebuild/restage for --target ${targetTripleArg}.`,
+      );
+      process.exit(1);
     } else {
       const foreign = files.find((f) => TRIPLE_RE.test(f));
       const bare = files.find((f) => !TRIPLE_RE.test(f));
@@ -173,15 +206,23 @@ function stageAddons() {
           `[stage] WARNING: no ${suffix} build for ${crate.name}; staging ${pick} under its own triple (${pickTriple}). Rebuild with the machine toolchain.`,
         );
       } else if (bare) {
-        pick = bare;
-        console.warn(
-          `[stage] WARNING: no target-triple build for ${crate.name}; staging bare ${pick} as ${crate.name}.${suffix}.node (ABI unverified).`,
+        // G0-a: a bare index.node has unverified ABI — refuse to label it
+        // with a guessed suffix. Exit 1 instead of the old warn-continue.
+        console.error(
+          `[stage] ERROR: no target-triple build for ${crate.name}; refusing to stage bare ${pick} ` +
+            `(ABI unverified${suffix ? `, would be labelled ${crate.name}.${suffix}.node` : ', napi suffix unresolved'}). ` +
+            'Rebuild with `pnpm build:native` or pass --target <triple>.',
         );
+        process.exit(1);
       }
     }
     if (!pick) {
-      console.warn(`[stage] no .node produced for ${crate.name} — skipped`);
-      continue;
+      // G0-a: nothing staged for a crate is a hard failure (was warn-skip,
+      // which silently produced incomplete installers).
+      console.error(
+        `[stage] ERROR: no .node produced for ${crate.name} — aborting (found: ${files.join(', ') || '(none)'}).`,
+      );
+      process.exit(1);
     }
 
     // Normalise the on-disk name to `<name>.<target-triple>.node` so the
@@ -221,6 +262,7 @@ function stageAddons() {
         platform: process.platform,
         arch: process.arch,
         targetTriple: suffix,
+        ...(targetTripleArg ? { rustTarget: targetTripleArg } : {}),
         addons: staged,
       },
       null,

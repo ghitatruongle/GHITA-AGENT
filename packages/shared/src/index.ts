@@ -9,3 +9,4 @@ export * from './react-ui.js';
 export * from './connection.js';
 
 export * from './untrusted.js';
+export * from './token-estimator.js';

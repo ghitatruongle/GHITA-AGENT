@@ -120,16 +120,15 @@ pub fn pty_spawn(
     on_data_tsfn.unref(&env)?;
 
     let on_exit_tsfn: ThreadsafeFunction<(String, Option<i32>, Option<i32>), ErrorStrategy::Fatal> =
-        on_exit
-            .create_threadsafe_function(
-                0,
-                |ctx: ThreadSafeCallContext<(String, Option<i32>, Option<i32>)>| {
-                    let id = ctx.env.create_string(&ctx.value.0)?.into_unknown();
-                    let code = unknown_from_option_i32(&ctx.env, ctx.value.1)?;
-                    let sig = unknown_from_option_i32(&ctx.env, ctx.value.2)?;
-                    Ok(vec![id, code, sig])
-                },
-            )?;
+        on_exit.create_threadsafe_function(
+            0,
+            |ctx: ThreadSafeCallContext<(String, Option<i32>, Option<i32>)>| {
+                let id = ctx.env.create_string(&ctx.value.0)?.into_unknown();
+                let code = unknown_from_option_i32(&ctx.env, ctx.value.1)?;
+                let sig = unknown_from_option_i32(&ctx.env, ctx.value.2)?;
+                Ok(vec![id, code, sig])
+            },
+        )?;
     let mut on_exit_tsfn = on_exit_tsfn;
     on_exit_tsfn.unref(&env)?;
 
@@ -144,7 +143,14 @@ pub fn pty_spawn(
         env: None,
     };
     let info = manager()
-        .spawn(&id, opts, Arc::new(NapiSink { on_data: on_data_tsfn, on_exit: on_exit_tsfn }))
+        .spawn(
+            &id,
+            opts,
+            Arc::new(NapiSink {
+                on_data: on_data_tsfn,
+                on_exit: on_exit_tsfn,
+            }),
+        )
         .map_err(napi::Error::from_reason)?;
     Ok(PtySpawnOutput {
         id: info.id,

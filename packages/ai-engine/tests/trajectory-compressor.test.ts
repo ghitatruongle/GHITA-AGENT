@@ -336,8 +336,8 @@ describe('TrajectoryCompressor', () => {
     it('29. estimated tokens are reasonable', () => {
       const messages = [msg('user', 'Hello world')];
       const analyses = comp.analyzeMessages(messages);
-      // "Hello world" = 11 chars → ceil(11/3) + 4 = 8 tokens
-      expect(analyses[0]!.estimatedTokens).toBe(8);
+      // "Hello world" = 11 chars → shared estimateTokens (ceil(11/4)=3) + 4 = 7 tokens
+      expect(analyses[0]!.estimatedTokens).toBe(7);
     });
 
     it('30. compression preserves message role types', () => {

@@ -2,6 +2,7 @@
 // Uses native Rust addon (crates/retrieval) when available, falls back to JS.
 
 import { loadNative } from '@ghita/native-bridge';
+import { estimateTokensMinOne } from '@ghita/shared';
 import type { Chunk, ChunkingOptions, IngestDocument } from './types.js';
 import { contentHash } from './loaders.js';
 
@@ -27,10 +28,6 @@ interface RetrievalNative {
 const retrievalBridge = () =>
   loadNative<RetrievalNative>('retrieval', undefined as unknown as RetrievalNative);
 
-function estimateTokens(text: string): number {
-  return Math.max(1, Math.round(text.length / 4));
-}
-
 function chunkId(docPath: string, index: number): string {
   return `${contentHash(docPath)}_${index}`;
 }
@@ -39,6 +36,9 @@ function chunkId(docPath: string, index: number): string {
 export function splitFixed(text: string, options: ChunkingOptions = {}): string[] {
   const chunkSize = options.chunkSize ?? 1200;
   if (chunkSize <= 0) return [];
+  // Empty text → [] (golden-pinned: splitters.parity.test.ts "empty" fixture,
+  // splitters.fuzz.test.ts BMP shape si=5). Matches Rust core early return.
+  if (!text) return [];
   const bridge = retrievalBridge();
   // Clamp like the Rust core: overlap ∈ [0, chunkSize/2]; non-positive
   // chunkSize yields no chunks (BUG-006 review parity guard).
@@ -52,42 +52,39 @@ export function splitFixed(text: string, options: ChunkingOptions = {}): string[
     }
   }
 
+  // JS fallback (no addon / addon throw): ONE code-point window loop for
+  // every input (T1 narrowing, group-leader 6). The former ASCII fast path
+  // windowed by UTF-16 units with the same overlap arithmetic, so this is
+  // output-identical on BMP text (splitters.parity/fuzz fixtures cover
+  // ascii/cjk/vietnamese/emoji) and surrogate-safe (BUG-006) by
+  // construction. Kept — NOT deleted — because the parity tests use this
+  // path as their JS oracle with the bridge forced off, and environments
+  // without the built addon (CI) must still chunk instead of returning [].
+  // Deleting it outright is a T2 step gated on the 13×6 addon matrix.
   const parts: string[] = [];
-  if (/[\ud800-\udfff]/.test(text)) {
-    // Surrogate-safe path (BUG-006): window by code points so a pair is
-    // never split into lone surrogates; mirrors the Rust core exactly.
-    const cps = Array.from(text);
-    let i = 0;
-    while (i < cps.length) {
-      let units = 0;
-      let j = i;
-      while (j < cps.length) {
-        const cp = cps[j];
-        if (cp === undefined || units + cp.length > chunkSize) break;
-        units += cp.length;
-        j++;
-      }
-      if (j === i) j = i + 1; // single code point wider than chunkSize
-      parts.push(cps.slice(i, j).join(''));
-      if (j >= cps.length) break;
-      let back = overlap;
-      let k = j;
-      while (k > i) {
-        const prev = cps[k - 1];
-        if (prev === undefined || prev.length > back) break;
-        back -= prev.length;
-        k--;
-      }
-      i = k;
+  const cps = Array.from(text);
+  let i = 0;
+  while (i < cps.length) {
+    let units = 0;
+    let j = i;
+    while (j < cps.length) {
+      const cp = cps[j];
+      if (cp === undefined || units + cp.length > chunkSize) break;
+      units += cp.length;
+      j++;
     }
-    return parts.filter((p) => p.trim().length > 0);
-  }
-  let start = 0;
-  while (start < text.length) {
-    const end = Math.min(start + chunkSize, text.length);
-    parts.push(text.slice(start, end));
-    if (end >= text.length) break;
-    start = end - overlap;
+    if (j === i) j = i + 1; // single code point wider than chunkSize
+    parts.push(cps.slice(i, j).join(''));
+    if (j >= cps.length) break;
+    let back = overlap;
+    let k = j;
+    while (k > i) {
+      const prev = cps[k - 1];
+      if (prev === undefined || prev.length > back) break;
+      back -= prev.length;
+      k--;
+    }
+    i = k;
   }
   return parts.filter((p) => p.trim().length > 0);
 }
@@ -96,6 +93,10 @@ export function splitFixed(text: string, options: ChunkingOptions = {}): string[
 export function splitMarkdown(text: string, options: ChunkingOptions = {}): string[] {
   const chunkSize = options.chunkSize ?? 1200;
   if (chunkSize <= 0) return [];
+  // Empty text → [] (golden-pinned, same fixtures as splitFixed). Matches
+  // Rust core early return; whitespace-only still flows through and is
+  // dropped by the trim filter below (also golden-pinned).
+  if (!text) return [];
   const overlap = Math.max(0, Math.min(options.overlap ?? 100, Math.floor(chunkSize / 2)));
   const bridge = retrievalBridge();
   if (bridge.native && typeof bridge.impl?.splitMarkdownNative === 'function') {
@@ -208,7 +209,7 @@ export function chunkDocument(
     docPath: doc.path,
     index,
     text,
-    tokenEstimate: estimateTokens(text),
+    tokenEstimate: estimateTokensMinOne(text),
     meta: { ...meta, heading: meta.heading },
   }));
 }

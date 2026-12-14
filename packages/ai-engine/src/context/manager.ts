@@ -1,5 +1,6 @@
 import type { ChatMessage } from '../types.js';
 import { TrajectoryCompressor } from './compressor.js';
+import { estimateTokens as estimateTokensShared } from '../utils/token-counter.js';
 
 export interface ContextConfig {
   maxTokens: number;
@@ -27,8 +28,8 @@ export class ContextManager {
   estimateTokens(messages: ChatMessage[]): number {
     let total = 0;
     for (const msg of messages) {
-      // Rough estimation
-      total += Math.ceil(msg.content.length / 3);
+      // Shared estimator (native BPE when available, heuristic otherwise)
+      total += estimateTokensShared(msg.content);
       total += 4; // overhead per message
     }
     return total;

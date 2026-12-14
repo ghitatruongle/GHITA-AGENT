@@ -14,7 +14,7 @@ use crate::hierarchy::{
 };
 use crate::{
     blast_radius as core_blast_radius, callees as core_callees, callers as core_callers,
-    find_cycles as core_find_cycles, pagerank as core_pagerank, CsrGraph,
+    find_cycles as core_find_cycles, pagerank as core_pagerank, CsrGraph, MAX_PAGERANK_NODES,
 };
 
 /// PageRank over CSR edge arrays. `from`/`to` are index-aligned.
@@ -27,6 +27,11 @@ pub fn pagerank(
     damping: Option<f64>,
     iterations: Option<u32>,
 ) -> Float32Array {
+    // Refuse absurd node counts BEFORE copying the edge arrays (the core
+    // applies the same cap to its own allocations).
+    if n as usize > MAX_PAGERANK_NODES {
+        return Vec::new().into();
+    }
     let mut w = Vec::with_capacity(from.len());
     for i in 0..from.len() {
         w.push(weight.get(i).copied().unwrap_or(1.0));

@@ -11,6 +11,17 @@ import type { SessionMessage } from '../search.js';
 import { loadNative } from '@ghita/native-bridge';
 
 interface RetrievalImportanceNative {
+  /**
+   * Real shared-token-count surface of the `retrieval` addon
+   * (crates/retrieval, `shared_counts_native` -> `importance::shared_counts`):
+   * per-entry counts of other-group entries sharing >30% of entry i's tokens.
+   * Both batch callers (scoreAll, scoreImportance) go through the
+   * behavioral probe + per-reply validation in nativeSharedCounts(); JS
+   * fallback stays one wave. Contract (importance.rs):
+   *   tokens[i] — sorted unique vocab-ids of entry i
+   *   group[i]  — canonical index of the first entry sharing entry i's id
+   *   reply     — number[] of length N (zeros when group.length !== N)
+   */
   sharedCountsNative(tokens: number[][], group: number[]): number[];
   /**
    * Real flat Jaccard surface of the `retrieval` addon (crates/retrieval,
@@ -157,17 +168,6 @@ export const FLAT_JACCARD_NATIVE_MAX_ENTRIES = 2000;
 
 const TOKEN_PATTERN = /[\p{L}\p{N}_-]+/gu;
 
-/** Hamming weight of a 32-bit word (Kernighan loop — words are sparse). */
-function popcount32(x: number): number {
-  let c = 0;
-  let v = x | 0;
-  while (v !== 0) {
-    v &= v - 1;
-    c++;
-  }
-  return c;
-}
-
 /** Flat-input builder shared by the probe and the real native calls. */
 function flattenTokenSets(
   sets: ReadonlyArray<readonly number[]>,
@@ -222,6 +222,20 @@ function normalizeJaccardFlatResult(
   };
 }
 
+/**
+ * Validate one `sharedCountsNative` reply: an array of exactly `n`
+ * non-negative integers. Anything else (wrong length, fractional/negative/
+ * non-finite values — a short or garbage array would poison frequencies
+ * with NaN) nulls the native leg for the call.
+ */
+function normalizeSharedCountsResult(result: unknown, n: number): number[] | null {
+  if (!Array.isArray(result) || result.length !== n) return null;
+  for (const v of result) {
+    if (typeof v !== 'number' || !Number.isInteger(v) || v < 0) return null;
+  }
+  return result as number[];
+}
+
 export class MemoryCompactor {
   private readonly config: Required<CompactConfig>;
   private lastCompactAt = 0;
@@ -239,6 +253,16 @@ export class MemoryCompactor {
    */
   private jaccardFlatProbe:
     | NonNullable<RetrievalImportanceNative['jaccardAdjacencyFlat']>
+    | null
+    | undefined = undefined;
+  /**
+   * Cached probe verdict for sharedCountsNative — same per-instance latch
+   * rule as jaccardFlatProbe above (a malformed probe or real reply
+   * disables the native leg for this instance; scoreAll/scoreImportance
+   * then run their exact JS loops).
+   */
+  private sharedCountsProbe:
+    | NonNullable<RetrievalImportanceNative['sharedCountsNative']>
     | null
     | undefined = undefined;
 
@@ -274,16 +298,11 @@ export class MemoryCompactor {
     const halfLife = this.config.decayHalfLifeDays;
     const recency = Math.pow(0.5, ageDays / halfLife);
 
-    // Frequency: how many other entries share similar tokens (normalized)
-    const entryTokens = this.tokenize(entry.content);
-    let sharedCount = 0;
-    for (const other of allEntries) {
-      if (other.id === entry.id) continue;
-      const otherTokens = this.tokenize(other.content);
-      let shared = 0;
-      for (const t of entryTokens) if (otherTokens.has(t)) shared++;
-      if (entryTokens.size > 0 && shared / entryTokens.size > 0.3) sharedCount++;
-    }
+    // Frequency: shared-token count via the probed native batch when
+    // available, else the original per-entry JS scan (byte-identical:
+    // same >0.3 float compare, same empty-set skip, same id skip).
+    const sharedCount = this.singleSharedCount(entry, allEntries);
+
     const frequency = Math.min(1, sharedCount / Math.max(allEntries.length * 0.1, 1));
 
     // Explicit relevance
@@ -297,12 +316,147 @@ export class MemoryCompactor {
     return { entryId: entry.id, recency, frequency, relevance, composite };
   }
 
+  /**
+   * Shared-token count for one entry against a block. The native
+   * `sharedCountsNative` is batch-shaped (the whole block's counts), so a
+   * single-entry call feeds it `[entry, ...allEntries]` with the entry's
+   * own group at index 0 and reads index 0 back: the addon skips
+   * same-group entries (id-equal — including `entry` itself when it is
+   * also in the block) and applies the same strict `> 0.3` float compare
+   * as the JS loop, so index 0 is exactly the historical count on a
+   * probe-passing reply. Any missing/throwing/malformed reply falls back
+   * to the original tokenize loop; a malformed real reply also latches
+   * the probe off (nativeSharedCounts), never a per-entry mix.
+   */
+  private singleSharedCount(entry: CompactableEntry, allEntries: CompactableEntry[]): number {
+    const block = [entry, ...allEntries];
+    const tokenSets = block.map((e) => this.tokenize(e.content));
+    const counts = this.nativeSharedCounts(tokenSets, block);
+    if (counts !== null) return counts[0] ?? 0;
+    const entryTokens = tokenSets[0]!;
+    let sharedCount = 0;
+    for (let i = 1; i < block.length; i++) {
+      if (block[i]!.id === entry.id) continue;
+      const otherTokens = tokenSets[i]!;
+      let shared = 0;
+      for (const t of entryTokens) if (otherTokens.has(t)) shared++;
+      if (entryTokens.size > 0 && shared / entryTokens.size > 0.3) sharedCount++;
+    }
+    return sharedCount;
+  }
+
+  /**
+   * Probed `sharedCountsNative` call for a whole entry block, or null to
+   * use the JS path. Builds the flat vocab-id layout the addon expects
+   * (sorted unique ids per entry; group = first index sharing the id —
+   * duplicate ids keep their own token sets, never keyed away), probes
+   * once per instance with known answers, then re-validates every real
+   * reply (length + non-negative integers) before any number is trusted.
+   * A malformed real reply latches the probe to null for this instance.
+   */
+  private nativeSharedCounts(
+    tokenSets: ReadonlyArray<ReadonlySet<string>>,
+    entries: ReadonlyArray<CompactableEntry>,
+  ): number[] | null {
+    const n = entries.length;
+    if (n === 0) return null; // nothing to count; JS path is trivial
+
+    const bridge = loadNative<RetrievalImportanceNative>(
+      'retrieval',
+      undefined as unknown as RetrievalImportanceNative,
+    );
+    if (!bridge.native) return null;
+    const fn = bridge.impl?.sharedCountsNative;
+    if (typeof fn !== 'function') return null;
+
+    const vocab = new Map<string, number>();
+    const tokenIds = tokenSets.map((set) => {
+      const ids: number[] = [];
+      for (const t of set) {
+        let v = vocab.get(t);
+        if (v === undefined) {
+          v = vocab.size;
+          vocab.set(t, v);
+        }
+        ids.push(v);
+      }
+      return ids.sort((a, b) => a - b);
+    });
+    const first = new Map<string, number>();
+    const group = entries.map((e, i) => {
+      const f = first.get(e.id);
+      if (f === undefined) {
+        first.set(e.id, i);
+        return i;
+      }
+      return f;
+    });
+
+    if (this.sharedCountsProbe === undefined) {
+      this.sharedCountsProbe = this.probeSharedCounts(fn);
+    }
+    if (this.sharedCountsProbe === null) return null;
+
+    try {
+      const counts = normalizeSharedCountsResult(fn(tokenIds, group), n);
+      if (counts === null) {
+        this.sharedCountsProbe = null; // latch off on a malformed real reply
+        return null;
+      }
+      return counts;
+    } catch {
+      this.sharedCountsProbe = null; // latch off on a throwing addon
+      return null;
+    }
+  }
+
+  /**
+   * Known-answer probe for sharedCountsNative. Per-entry denominator is the
+   * entry's OWN token count (importance.rs: shared/size_i > 0.3 in f64, with
+   * size_i = 0 skipped), so counts are asymmetric when sizes differ:
+   *   i0 {0,1,2,3} (size 4): vs1 2/4, vs2 2/4, vs4 2/4, vs5 2/4 all > 0.3 -> 4
+   *   i1 {0,1,8,9} (size 4): vs0 2/4, vs4 2/4, vs5 2/4 -> 3 (vs2 shares 0)
+   *   i2 {2,3,4,5} (size 4): vs0 2/4 only -> 1 (vs1/vs4/vs5 share 0)
+   *   i3 {} (size 0): skipped -> 0
+   *   i4/i5 {0,1} (size 2, same group 4): each 2/2 vs entries 0 and 1, and
+   *     same-group partner skipped -> 2 each
+   * Expected [4,3,1,0,2,2] (verified against the real .node addon). The old
+   * [2,2,2,0,1,1] wrongly counted only within {0,1,2} and ignored the
+   * entries-4/5 overlap. Anything else — missing export, throw, wrong
+   * shape, fixture mismatch — returns null and callers never touch the
+   * native leg.
+   */
+  private probeSharedCounts(
+    fn: NonNullable<RetrievalImportanceNative['sharedCountsNative']>,
+  ): NonNullable<RetrievalImportanceNative['sharedCountsNative']> | null {
+    try {
+      const tokens = [
+        [0, 1, 2, 3],
+        [0, 1, 8, 9],
+        [2, 3, 4, 5],
+        [] as number[],
+        [0, 1],
+        [0, 1],
+      ];
+      const group = [0, 1, 2, 3, 4, 4];
+      const counts = normalizeSharedCountsResult(fn(tokens, group), 6);
+      if (counts === null) return null;
+      const expected = [4, 3, 1, 0, 2, 2];
+      for (let i = 0; i < expected.length; i++) {
+        if (counts[i] !== expected[i]) return null;
+      }
+      return fn;
+    } catch {
+      return null;
+    }
+  }
+
   /** Score all entries at once. v1.2.0-demo1: shared-token pair counts run
-   * through the Rust `retrieval` addon when available (shared_counts_native),
-   * otherwise via the cheaper of two exact JS strategies — per-entry bitsets
-   * over a small vocabulary, or inverted-index accumulation for sparse vocab —
-   * instead of the old O(n²) pairwise set scan. Output is bit-identical to
-   * the pairwise loop (golden test: compact-scoreall-golden.test.ts). */
+   * through the Rust `retrieval` addon when available (shared_counts_native,
+   * behaviorally probed in nativeSharedCounts), otherwise via the exact
+   * pairwise JS loop in jsSharedCounts (T1-narrowed: the adaptive
+   * bitset/inverted-index strategies were deleted; output stays
+   * bit-identical — golden test: compact-scoreall-golden.test.ts). */
   scoreAll(entries: CompactableEntry[], now?: number): ImportanceScore[] {
     const currentTime = now ?? Date.now();
     const N = entries.length;
@@ -310,49 +464,8 @@ export class MemoryCompactor {
     // own tokens — a Map keyed by id would keep only the last entry's set.
     const tokenSets: Array<Set<string>> = entries.map((e) => this.tokenize(e.content));
 
-    let sharedCounts: number[] | Int32Array | null = null;
-    const bridge = loadNative<RetrievalImportanceNative>(
-      'retrieval',
-      undefined as unknown as RetrievalImportanceNative,
-    );
-    if (bridge.native && typeof bridge.impl?.sharedCountsNative === 'function') {
-      try {
-        const vocab = new Map<string, number>();
-        const tokenIds = entries.map((_, idx) => {
-          const ids: number[] = [];
-          for (const t of tokenSets[idx]!) {
-            let v = vocab.get(t);
-            if (v === undefined) {
-              v = vocab.size;
-              vocab.set(t, v);
-            }
-            ids.push(v);
-          }
-          return ids.sort((a, b) => a - b);
-        });
-        const first = new Map<string, number>();
-        const group = entries.map((e, i) => {
-          const f = first.get(e.id);
-          if (f === undefined) {
-            first.set(e.id, i);
-            return i;
-          }
-          return f;
-        });
-        const nativeCounts = bridge.impl.sharedCountsNative(tokenIds, group);
-        // Validate native length — a short array would yield NaN frequencies.
-        if (Array.isArray(nativeCounts) && nativeCounts.length === N) {
-          sharedCounts = nativeCounts;
-        } else {
-          sharedCounts = null;
-        }
-      } catch {
-        sharedCounts = null; // fall through to the JS path
-      }
-    }
-    if (!sharedCounts || sharedCounts.length !== N) {
-      sharedCounts = this.jsSharedCounts(entries, tokenSets);
-    }
+    const sharedCounts: number[] | Int32Array =
+      this.nativeSharedCounts(tokenSets, entries) ?? this.jsSharedCounts(entries, tokenSets);
 
     return entries.map((entry, i) => {
       const ageMs = Math.max(0, currentTime - entry.timestamp);
@@ -372,74 +485,43 @@ export class MemoryCompactor {
     });
   }
 
-  /** JS reference for shared-token counts (bitset / inverted-index adaptive). */
+  /**
+   * JS fallback for shared-token counts — the original pairwise loop.
+   *
+   * T1 narrowing (group-leader 6): the former adaptive bitset /
+   * inverted-index body (~70 lines, + popcount32) is deleted; when the
+   * probed native leg is unavailable this runs the exact historical
+   * semantics instead (skip by id equality — self + duplicate ids —
+   * empty-set skip, strict `> 0.3` float compare on the entry's OWN
+   * token count). compact-shared-counts.test.ts pins native == this
+   * pairwise oracle (dense/sparse/dup-group/boundary fixtures + 50-round
+   * fuzz, skipped without the addon) and compact-scoreall-golden.test.ts
+   * pins scoreAll == the same oracle, so the deletion is parity-exact.
+   * The fallback itself is KEPT, not deleted: environments without the
+   * built addon (CI Linux test job) and the per-instance latch-off path
+   * still need correct counts — removing it outright is a T2 step gated
+   * on the 13×6 addon matrix (see chosenPolicy).
+   */
   private jsSharedCounts(
     entries: CompactableEntry[],
     tokenSets: Array<Set<string>>,
   ): Int32Array {
     const N = entries.length;
-    // Vocabulary ids.
-    const vocab = new Map<string, number>();
-    for (const set of tokenSets) {
-      for (const t of set) if (!vocab.has(t)) vocab.set(t, vocab.size);
-    }
-    const V = vocab.size;
-    const words = Math.max(1, Math.ceil(V / 32));
-
-    // Inverted index + its total accumulation cost Σ_t postings(t)².
-    const postings: number[][] = Array.from({ length: V }, () => []);
-    for (let i = 0; i < N; i++) {
-      const set = tokenSets[i]!;
-      for (const t of set) postings[vocab.get(t)!]!.push(i);
-    }
-    let invCost = 0;
-    for (const p of postings) invCost += p.length * p.length;
-    const bitCost = N * N * words;
-
     const sharedCounts = new Int32Array(N);
-    if (bitCost <= invCost) {
-      // Dense/small vocab: bitset intersection via popcount.
-      const bits: Uint32Array[] = [];
-      for (let i = 0; i < N; i++) {
-        const b = new Uint32Array(words);
-        for (const t of tokenSets[i]!) {
-          const vi = vocab.get(t)!;
-          b[vi >> 5] = (b[vi >> 5] ?? 0) | (1 << (vi & 31));
-        }
-        bits.push(b);
+    for (let i = 0; i < N; i++) {
+      const setI = tokenSets[i]!;
+      const size = setI.size;
+      if (size === 0) continue;
+      const idI = entries[i]!.id;
+      let count = 0;
+      for (let j = 0; j < N; j++) {
+        if (entries[j]!.id === idI) continue;
+        const setJ = tokenSets[j]!;
+        let shared = 0;
+        for (const t of setI) if (setJ.has(t)) shared++;
+        if (shared / size > 0.3) count++;
       }
-      for (let i = 0; i < N; i++) {
-        const idI = entries[i]!.id;
-        const size = tokenSets[i]!.size;
-        if (size === 0) continue;
-        const bi = bits[i]!;
-        let count = 0;
-        for (let j = 0; j < N; j++) {
-          // Original loop skipped by id equality (covers self + duplicate ids).
-          if (entries[j]!.id === idI) continue;
-          const bj = bits[j]!;
-          let shared = 0;
-          for (let w = 0; w < words; w++) shared += popcount32(bi[w]! & bj[w]!);
-          if (shared / size > 0.3) count++;
-        }
-        sharedCounts[i] = count;
-      }
-    } else {
-      // Sparse vocab: accumulate shared-token counts through postings.
-      for (let i = 0; i < N; i++) {
-        const idI = entries[i]!.id;
-        const set = tokenSets[i]!;
-        if (set.size === 0) continue;
-        const counts = new Int32Array(N);
-        for (const t of set) {
-          for (const o of postings[vocab.get(t)!] ?? []) counts[o] = (counts[o] ?? 0) + 1;
-        }
-        let count = 0;
-        for (let j = 0; j < N; j++) {
-          if (entries[j]!.id !== idI && counts[j]! / set.size > 0.3) count++;
-        }
-        sharedCounts[i] = count;
-      }
+      sharedCounts[i] = count;
     }
     return sharedCounts;
   }

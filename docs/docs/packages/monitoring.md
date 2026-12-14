@@ -22,7 +22,7 @@ const monitor = new MonitoringHub({
   sentry: {
     dsn: process.env.SENTRY_DSN!,
     environment: process.env.NODE_ENV ?? 'development',
-    release: 'ghita@0.0.2-beta',
+    release: 'ghita@0.0.2',
     sampleRate: 1.0,
     tracesSampleRate: 0.1,
   },

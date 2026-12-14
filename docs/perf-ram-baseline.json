@@ -1,6 +1,6 @@
 {
   "ram.scanner.heapMb": 0.03,
-  "ram.bm25.heapMb": 25.06,
+  "ram.bm25.heapMb": 35.69,
   "ram.chat200.heapMb": 0.09,
   "ram.terminal10k.heapMb": 3.6,
   "ram.peakRssMb": 115.5

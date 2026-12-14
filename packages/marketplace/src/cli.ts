@@ -1,4 +1,4 @@
-import { join } from 'node:path';
+import { join, relative, resolve, sep } from 'node:path';
 import { homedir } from 'node:os';
 import { mkdir, readFile, writeFile, rm, readdir } from 'node:fs/promises';
 import * as crypto from 'node:crypto';
@@ -15,6 +15,52 @@ import { validateManifest, compareSemver, manifestFromPackageJson } from './mani
 
 const DEFAULT_INSTALL_DIR = join(homedir(), '.ghita', 'plugins');
 const DEFAULT_LOCKFILE = join(homedir(), '.ghita', 'plugins.lock');
+
+/**
+ * Một segment id hợp lệ: chỉ chữ thường/số và `-_.` ở giữa, không bắt đầu
+ * bằng `.`/`-` và không kết thúc bằng `.`/`-` (tránh `.`, `..`, `x.` trên
+ * Windows bị chuẩn hoá thành thư mục khác). Cùng tinh thần sanitize ở
+ * hub-registry.ts (`replace(/[^a-zA-Z0-9._-]/g, '_')`) nhưng fail-closed:
+ * id xấu bị từ chối thay vì bị đổi thành tên khác.
+ */
+const SAFE_ID_SEGMENT = /^[a-z0-9][a-z0-9._-]*[a-z0-9_]$/;
+const SAFE_ID_SEGMENT_SINGLE = /^[a-z0-9]$/;
+
+/**
+ * Kiểm tra id plugin an toàn để dùng làm tên thư mục: tối đa 2 segment
+ * (dạng scoped `scope/name` như schema ở manifest.ts:42), mỗi segment
+ * theo SAFE_ID_SEGMENT. Chặn tuyệt đối `../`, dấu tách đường dẫn `\`/`/`
+ * thừa, ký tự điều khiển và id rỗng.
+ */
+function isSafePluginId(id: string): boolean {
+  if (typeof id !== 'string' || id.length === 0 || id.length > 128) return false;
+  const bare = id.startsWith('@') ? id.slice(1) : id;
+  const segments = bare.split('/');
+  if (segments.length > 2) return false;
+  return segments.every(
+    (segment) =>
+      segment.length >= 1 &&
+      segment.length <= 64 &&
+      (SAFE_ID_SEGMENT_SINGLE.test(segment) || SAFE_ID_SEGMENT.test(segment)) &&
+      !segment.includes('..'),
+  );
+}
+
+/**
+ * Nối `baseDir` với các segment đã-validate và khẳng định kết quả nằm
+ * nghiêm ngặt bên trong `baseDir` (không phải chính baseDir, không thoát
+ * ra ngoài bằng `..`/đường dẫn tuyệt đối). Ném lỗi nếu vi phạm — gọi tại
+ * điểm nối đường dẫn trước mọi mkdir/rm/ghi file.
+ */
+function resolveInside(baseDir: string, ...segments: string[]): string {
+  const base = resolve(baseDir);
+  const target = resolve(base, ...segments);
+  const rel = relative(base, target);
+  if (rel === '' || rel === '..' || rel.startsWith(`..${sep}`)) {
+    throw new Error(`Path escapes install directory: ${segments.join('/')}`);
+  }
+  return target;
+}
 
 /**
  * Plugin Marketplace CLI.
@@ -73,12 +119,16 @@ export class PluginCLI {
       // Validate manifest
       const validated = validateManifest(manifest);
 
-      // Create install directory
-      const pluginDir = join(dir, validated.id);
+      // Create install directory (id đã qua validateManifest + kiểm tra
+      // traversal tại điểm nối đường dẫn trước khi chạm filesystem)
+      if (!isSafePluginId(validated.id)) {
+        throw new Error(`Invalid plugin id: ${validated.id}`);
+      }
+      const pluginDir = resolveInside(dir, ...validated.id.replace(/^@/, '').split('/'));
       await mkdir(pluginDir, { recursive: true });
 
       // Write manifest to disk
-      const manifestPath = join(pluginDir, 'manifest.json');
+      const manifestPath = resolveInside(pluginDir, 'manifest.json');
       const integrity = this.computeIntegrity(JSON.stringify(validated));
 
       const installed: InstalledPlugin = {
@@ -114,9 +164,19 @@ export class PluginCLI {
    * Uninstall a plugin by ID.
    */
   async uninstall(pluginId: string): Promise<CLIResult> {
-    const pluginDir = join(this.installDir, pluginId);
-
     try {
+      if (!isSafePluginId(pluginId)) {
+        return {
+          success: false,
+          message: `Invalid plugin id: ${pluginId}`,
+          errors: ['INVALID_ID'],
+        };
+      }
+      const pluginDir = resolveInside(
+        this.installDir,
+        ...pluginId.replace(/^@/, '').split('/'),
+      );
+
       await rm(pluginDir, { recursive: true, force: true });
 
       // Update lockfile
@@ -210,7 +270,12 @@ export class PluginCLI {
    */
   async getInstalled(pluginId: string): Promise<InstalledPlugin | null> {
     try {
-      const manifestPath = join(this.installDir, pluginId, 'manifest.json');
+      if (!isSafePluginId(pluginId)) return null;
+      const pluginDir = resolveInside(
+        this.installDir,
+        ...pluginId.replace(/^@/, '').split('/'),
+      );
+      const manifestPath = resolveInside(pluginDir, 'manifest.json');
       const content = await readFile(manifestPath, 'utf-8');
       return JSON.parse(content) as InstalledPlugin;
     } catch {
@@ -228,7 +293,15 @@ export class PluginCLI {
     }
 
     plugin.enabled = enabled;
-    const manifestPath = join(this.installDir, pluginId, 'manifest.json');
+    if (!isSafePluginId(pluginId)) {
+      return {
+        success: false,
+        message: `Invalid plugin id: ${pluginId}`,
+        errors: ['INVALID_ID'],
+      };
+    }
+    const pluginDir = resolveInside(this.installDir, ...pluginId.replace(/^@/, '').split('/'));
+    const manifestPath = resolveInside(pluginDir, 'manifest.json');
     await writeFile(manifestPath, JSON.stringify(plugin, null, 2), 'utf-8');
 
     return { success: true, message: `${pluginId} ${enabled ? 'enabled' : 'disabled'}.`, plugin };
@@ -244,7 +317,13 @@ export class PluginCLI {
       const manifest = manifestFromPackageJson(pkg);
       const validated = validateManifest(manifest);
 
-      const pluginDir = join(this.installDir, validated.id);
+      if (!isSafePluginId(validated.id)) {
+        throw new Error(`Invalid plugin id: ${validated.id}`);
+      }
+      const pluginDir = resolveInside(
+        this.installDir,
+        ...validated.id.replace(/^@/, '').split('/'),
+      );
       await mkdir(pluginDir, { recursive: true });
 
       const installed: InstalledPlugin = {
@@ -255,7 +334,7 @@ export class PluginCLI {
       };
 
       await writeFile(
-        join(pluginDir, 'manifest.json'),
+        resolveInside(pluginDir, 'manifest.json'),
         JSON.stringify(installed, null, 2),
         'utf-8',
       );
