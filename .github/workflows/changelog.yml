@@ -67,7 +67,7 @@ jobs:
         # Workflow permissions). Until then the action fails with "GitHub
         # Actions is not permitted to create or approve pull requests".
         continue-on-error: true
-        uses: peter-evans/create-pull-request@v6
+        uses: peter-evans/create-pull-request@v8
         with:
           commit-message: "docs: update changelog for ${{ github.ref_name || inputs.version }}"
           title: "docs: update changelog for ${{ github.ref_name || inputs.version }}"
