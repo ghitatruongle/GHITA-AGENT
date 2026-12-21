@@ -33,7 +33,7 @@
     "@xterm/addon-fit": "^0.10.0",
     "@xterm/xterm": "^6.0.0",
     "framer-motion": "^12.42.2",
-    "lucide-react": "^1.18.0",
+    "lucide-react": "^1.94.0",
     "react": "^18.3.1",
     "react-dom": "^18.3.1",
     "react-error-boundary": "^4.1.2",
