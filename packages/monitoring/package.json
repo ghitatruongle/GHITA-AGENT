@@ -24,7 +24,7 @@
   },
   "dependencies": {
     "@ghita/shared": "workspace:*",
-    "@sentry/node": "^10.56.0"
+    "@sentry/node": "^10.78.2"
   },
   "devDependencies": {
     "@types/node": "^20.19.43",
