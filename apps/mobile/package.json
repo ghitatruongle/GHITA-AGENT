@@ -18,7 +18,7 @@
   "dependencies": {
     "@babel/runtime": "^7.29.2",
     "@ghita/shared": "workspace:*",
-    "@noble/ciphers": "^2.3.0",
+    "@noble/ciphers": "^2.5.0",
     "@noble/hashes": "^2.3.0",
     "@notifee/react-native": "^9.1.8",
     "@react-native-async-storage/async-storage": "^2.1.0",
