@@ -43,7 +43,7 @@
     "remark-gfm": "^4.0.1",
     "socket.io": "^4.8.4",
     "socket.io-client": "^4.8.4",
-    "zustand": "^5.0.14"
+    "zustand": "^5.1.0"
   },
   "devDependencies": {
     "@tauri-apps/cli": "^2.12.4",
